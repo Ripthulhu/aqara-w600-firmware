@@ -134,7 +134,7 @@ static void __attribute__((noinline)) movement_poll(struct w600_valve_calibratio
         c->moving=false; e->moving=false; c->have_move=true; c->last_move_at=now;
         return;
     }
-    if (!e->mode_known || live(c) || e->calibration_pending) return;
+    if (e->mode_known!=1 || live(c) || e->calibration_pending) return;
     if (!c->calibration_applied || !c->position.valid) {
         e->control_error=W600_CONTROL_NEEDS_CALIBRATION; return;
     }

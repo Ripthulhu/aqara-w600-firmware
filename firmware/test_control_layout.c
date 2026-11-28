@@ -7,11 +7,12 @@
 const uint32_t w600_test_control_layout[]={
     offsetof(struct w600_valve_calibration,position),
     offsetof(struct w600_valve_calibration,calibration_applied),
-    offsetof(struct w600_endpoint,control_error)
+    offsetof(struct w600_endpoint,control_error),
+    offsetof(struct w600_endpoint,mode_known),
+    offsetof(struct motor_position,active)
 };
 #define SEQ(member) (offsetof(struct w600_valve_calibration,sequence)+offsetof(struct motor_calibration,member))
-/* Separate optional array: existing three-word control-layout ABI stays intact.
- * All offsets below are relative to the valve symbol, not guessed SRAM addresses. */
+/* All offsets below are relative to the valve symbol, not guessed SRAM addresses. */
 const uint32_t w600_test_confirmation_layout[]={
     1,sizeof(struct w600_valve_calibration),sizeof(struct motor_calibration),
     SEQ(state),SEQ(phase),SEQ(error),SEQ(action),SEQ(attempt_started_at),SEQ(last_token),

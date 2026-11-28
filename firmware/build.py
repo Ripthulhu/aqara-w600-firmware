@@ -17,6 +17,7 @@ parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--raw-probe-bench",action="store_true")
 parser.add_argument("--display-probe-bench",action="store_true")
 parser.add_argument("--motor-service-bench",action="store_true")
+parser.add_argument("--mount-bench",action="store_true",help="Enable SWD-only mounting motor commands in a lab image")
 parser.add_argument("--flash-application",action="store_true")
 parser.add_argument("--deep-sleep",action="store_true",help="Enable experimental STOP mode at boot (requires hardware wake checks)")
 parser.add_argument("--development-link-only",action="store_true",help="Compile/test/link a FLASH development image; leave runtime qualification pending")
@@ -28,6 +29,7 @@ if not 1<=args.controller_revision<=65535:parser.error("Controller revision outs
 if flash and not 46<=args.controller_revision<=255:parser.error("OTA-enabled application revision must be46..255")
 if args.development_link_only and not flash:parser.error("Development link-only requires --flash-application")
 if args.deep_sleep and not flash:parser.error("Deep sleep requires --flash-application")
+if args.mount_bench and not (flash and args.development_link_only):parser.error("Mount bench requires a development-only application")
 service=args.motor_service_bench or flash
 if flash and (args.raw_probe_bench or args.display_probe_bench or args.motor_service_bench):
     parser.error("The persistent application is not an automatic bench motor run")
@@ -139,6 +141,7 @@ if service: flags.append("-DW600_MOTOR_SERVICE=1")
 if args.motor_service_bench: flags += ["-DW600_MOTOR_SERVICE_BENCH=1","-DW600_MOTOR_DIRECTION="+str(args.motor_direction)]
 if flash: flags += ["-DW600_FLASH_APPLICATION=1","-DW600_OTA_RECEIVER=1"]
 if args.deep_sleep: flags += ["-DW600_DEEP_SLEEP=1"]
+if args.mount_bench: flags += ["-DW600_MOUNT_BENCH=1"]
 flags += ["-DW600_CONTROLLER_REVISION="+str(args.controller_revision)]
 objects=[]
 for unit in units:
@@ -157,7 +160,7 @@ if flash:
     layout_bin=OUT/"test-control-layout.bin"
     subprocess.check_call([PREFIX+"gcc",*flags,"-c",str(ROOT/"test_control_layout.c"),"-o",str(layout_obj)])
     subprocess.check_call([PREFIX+"objcopy","-O","binary","-j",".rodata.w600_test_control_layout",str(layout_obj),str(layout_bin)])
-    control_layout=list(struct.unpack("<3I",layout_bin.read_bytes()))
+    control_layout=list(struct.unpack("<5I",layout_bin.read_bytes()))
     confirmation_layout_bin=OUT/"test-confirmation-layout.bin"
     subprocess.check_call([PREFIX+"objcopy","-O","binary","-j",".rodata.w600_test_confirmation_layout",str(layout_obj),str(confirmation_layout_bin)])
     confirmation_layout=list(struct.unpack("<23I",confirmation_layout_bin.read_bytes()))

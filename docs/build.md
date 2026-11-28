@@ -26,7 +26,7 @@ Set `CIU32_SDK` to the SDK project folder:
 export CIU32_SDK='/absolute/path/to/CIU32L071 EclipseExampleProject'
 python3 firmware/build.py \
   --flash-application \
-  --controller-revision 50 \
+  --controller-revision 55 \
   --development-link-only
 ```
 
@@ -37,17 +37,25 @@ image. The full lab model run also needs `unicorn`, `pyelftools`,
 and recorded fixtures. Do not use bench-motor options on a mounted or unattended
 head.
 
-Release 54 uses `--deep-sleep` to enter STOP once the display is off and the
+Releases 54 and later use `--deep-sleep` to enter STOP once the display is off and the
 valve is idle. Local builds without the flag use light sleep. The full test
 run checks wake from the radio, both dial directions, the button, and the timer.
 Standby current and battery life have not been measured for this release.
 
 On a runtime radio or STOP fault, the controller verifies motor shutdown and
 requests one recovery reboot if flash is idle and outside OTA. It retains the
-fault code in SRAM and uses light sleep after that reboot. Position must be
-established again; the firmware does not start calibration on its own. A repeat
+fault code in SRAM and uses light sleep after that reboot. The firmware does
+not start calibration on its own. A repeat
 fault remains stopped rather than rebooting again. The linked tests inject both
 fault classes and check that the recovered controller answers a radio command.
+
+Controller 55 keeps calibration and position through ordinary STOP. On a
+firmware-requested recovery reset, it also restores the most recent stopped
+position and calibrated travel times from a one-use RAM record. It still boots
+Off. A power loss, move interrupted in progress, missing or damaged record, or
+firmware update requires a fresh reference. This does not write flash on moves.
+SWD-only mounting commands are excluded from the normal build; use
+`--mount-bench --development-link-only` for an off-radiator lab image.
 
 ## Update authorization and packaging
 
@@ -67,7 +75,7 @@ as `W600-2848.ota`, then run:
 
 ```sh
 python3 tools/package_ota.py --stock W600-2848.ota \
-  --image w600-controller50.bin --revision 50 --output w600-custom50.ota
+  --image w600-controller55.bin --revision 55 --output w600-custom55.ota
 ```
 
 The packer checks the donor's pinned SHA-256 and keeps its radio payload

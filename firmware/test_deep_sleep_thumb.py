@@ -6,6 +6,7 @@ import struct
 import sys
 
 import test_sleep_clock_thumb as clock
+from test_motor_service_thumb import RepeatCore
 from uart_wire_stress import WireCore
 
 app, service, RCC, LP = clock.app, clock.service, clock.RCC, clock.LP
@@ -125,9 +126,19 @@ class DeepCore(WireCore, clock.ClockCore):
         return struct.unpack('<9I', self.cpu.mem_read(self.symbols['stop_report'], 36))
 
 
-def run(data, symbols, scenario):
+def seed_stopped_reference(m, symbols, layout):
+    at = symbols['valve'] + layout[0]
+    assert RepeatCore.call(m, 'motor_position_reference', at, 44000, 39000, 0) == 1
+    m.put(at + 8, 376500)
+    m.cpu.mem_write(symbols['valve'] + layout[1], b'\x01')
+    m.cpu.mem_write(symbols['radio'] + layout[3], b'\x02')
+    return at
+
+
+def run(data, symbols, scenario, layout):
     m = DeepCore(data, symbols, scenario)
     m.boot()
+    at = seed_stopped_reference(m, symbols, layout) if scenario == 'timer' else None
     assert m.get(symbols['w600_stop_bench_enable']) == 1
     start_target = app.base.Frame(0x60, 2, bytes.fromhex('07000407d0'))
     m.rx.extend(app.base.encode(start_target))
@@ -139,6 +150,8 @@ def run(data, symbols, scenario):
         app.until(m, lambda: m.stop_report()[7] >= 3)
         assert 11400 <= m.get(symbols['app_ticks']) <= 11600
         assert m.display_report()[5] == 0x10000
+        assert (m.get(at), m.get(at + 4), m.get(at + 8)) == (44000, 39000, 376500)
+        assert m.cpu.mem_read(symbols['valve'] + layout[1], 1) == b'\x01'
     elif scenario.startswith('zigbee'):
         ack = app.base.Frame(0x65, 3, bytes.fromhex('000700'))
         try:
@@ -175,7 +188,7 @@ class RecoveryCore(DeepCore):
 
     def code(self, cpu, address, size, user):
         if address == self.symbols['fatal']:
-            self.fatal_steps = -64  # Let the reset guard complete before the model stops.
+            self.fatal_steps = -256  # Include the retained-reference write before stopping the model.
         super().code(cpu, address, size, user)
 
     def write(self, cpu, access, address, size, value, user):
@@ -189,9 +202,15 @@ class RecoveryCore(DeepCore):
                 self.pending.append((address, value ^ 1))
 
 
-def recovery_run(data, symbols, fault):
+def recovery_run(data, symbols, fault, layout, *, interrupted=False):
     m = RecoveryCore(data, symbols, fault)
     m.boot()
+    # Exercise the restore path with a settled partial opening, not a guessed endpoint.
+    at = seed_stopped_reference(m, symbols, layout)
+    app.until(m, lambda: any(bytes.fromhex('071c030178') in f.payload
+        for f in (app.frames(m) or []) if f.kind == 5))
+    if interrupted:
+        m.cpu.mem_write(at + layout[4], b'\x01')
     if fault == 'stop_recovery':
         app.until(m, lambda: m.clock_report()[0] == 5 and m.get(symbols['vbat_report'] + 36) == 1)
         m.put(symbols['app_ticks'], 10000)
@@ -205,16 +224,36 @@ def recovery_run(data, symbols, fault):
     # A fresh core supplies the reset bootloader/clock handoff, with only the
     # recovery record carried over. Verify it responds before injecting again.
     r = RecoveryCore(data, symbols, 'radio_recovery')
-    r.put(cookie, m.get(cookie)); r.put(cookie + 4, m.get(cookie + 4))
+    saved = bytes(m.cpu.mem_read(cookie, 24))
+    r.cpu.mem_write(cookie, saved)
+    r.put(RCC + 0x44, 1 << 28)
     r.boot()
     assert r.get(symbols['w600_stop_bench_enable']) == 0 and r.report()[2:4] == (2, 0)
     r.rx.extend(app.base.encode(app.base.Frame(0x60, 2, bytes.fromhex('07000407d0'))))
     app.until(r, lambda: app.reply_count(r) == 1)
-    assert not r.stops and r.off()
+    assert not r.stops and r.off() and not r.timer_runs
+    assert r.get(cookie + 8) == 0
+    if interrupted:
+        app.until(r, lambda: any(f.kind == 5 and f.payload.startswith(
+            bytes.fromhex('071c03ffff07030000')) for f in (app.frames(r) or [])))
+    else:
+        app.until(r, lambda: any(f.kind == 5 and f.payload.startswith(
+            bytes.fromhex('070b0001071c03017807030000')) for f in (app.frames(r) or [])))
+        assert (r.get(at), r.get(at + 4), r.get(at + 8)) == (44000, 39000, 376500)
+        for bad in ('cold', 'checksum') if fault == 'radio_recovery' else ():
+            other = RecoveryCore(data, symbols, 'radio_recovery')
+            other.cpu.mem_write(cookie, saved)
+            other.put(RCC + 0x44, (1 << 27) if bad == 'cold' else (1 << 28))
+            if bad == 'checksum': other.put(cookie + 16, 0)
+            other.boot()
+            app.until(other, lambda: any(f.kind == 5 and f.payload.startswith(
+                bytes.fromhex('071c03ffff07030000')) for f in (app.frames(other) or [])))
+            assert other.off() and not other.timer_runs
     r.uart_error = 8
     app.until(r, lambda: r.reason == 'fatal')
     assert r.reset_requests == 0 and r.off(), 'A repeating fault must not reboot-loop'
     return dict(cause=m.report()[3], detail=m.get(cookie + 4) >> 8, radio_reply_after_restart=True,
+                settled_reference_restored=not interrupted,
                 deep_sleep_disabled=True, reset_requests=m.reset_requests, repeat_reset_requests=0)
 
 
@@ -227,7 +266,13 @@ if __name__ == '__main__':
     expected = CASES + RECOVERY_CASES
     for case in tuple(sys.argv[2:]) or expected:
         assert case in expected
-        cases[case] = (recovery_run if case in RECOVERY_CASES else run)(data, manifest['symbols'], case)
+        if case in RECOVERY_CASES:
+            cases[case] = recovery_run(data, manifest['symbols'], case, manifest['test_control_layout'])
+            if case == 'radio_recovery':
+                cases[case]['interrupted'] = recovery_run(data, manifest['symbols'], case,
+                    manifest['test_control_layout'], interrupted=True)
+        else:
+            cases[case] = run(data, manifest['symbols'], case, manifest['test_control_layout'])
         print('PASS linked deep-sleep wake:', case, flush=True)
     (out / 'deep-sleep-thumb-results.json').write_text(json.dumps(dict(
         complete=set(cases) == set(expected), bin_sha256=manifest['bin_sha256'], cases=cases,

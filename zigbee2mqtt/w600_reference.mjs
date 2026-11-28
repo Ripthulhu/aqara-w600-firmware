@@ -2,6 +2,7 @@
 export const UNKNOWN_POSITION = 6553.5;
 const POSITION_ATTRIBUTE = 0x0360;
 const CALIBRATION_ATTRIBUTE = 0x027b;
+const MODE_ATTRIBUTE = 0x0271;
 
 export function withReferenceState(definition) {
   const references = new Map();
@@ -47,9 +48,8 @@ export function withReferenceState(definition) {
         }
       }
       if (reference.ready && reference.position !== undefined) {
-        const off = raw[0x0271] === 0 || (raw[0x0271] === undefined && meta?.state?.system_mode === 'off');
         result = {position: reference.position, calibrated: 'ready',
-          running_state: !off && reference.position > 0 ? 'heat' : 'idle'};
+          running_state: reference.position > 0 ? 'heat' : 'idle'};
         reference = null;
       } else {
         result = {position: null, calibrated: reference.status, running_state: 'idle'};
@@ -64,7 +64,14 @@ export function withReferenceState(definition) {
     ...converter,
     async convert(model, msg, publish, options, meta) {
       const correction = corrections(msg, meta);
-      const normalize = (state) => correction ? {...state, ...correction} : state;
+      const rawMode = msg.cluster === 'manuSpecificLumi' ? msg.data?.[MODE_ATTRIBUTE] : undefined;
+      const normalize = (state) => {
+        if (!correction) return state;
+        const off = rawMode === 0 ||
+          (rawMode === undefined && (state?.system_mode ?? meta?.state?.system_mode) === 'off');
+        // A valve can still report an opening while closing after Off.
+        return {...state, ...correction, ...(off && {running_state: 'idle'})};
+      };
       const wrappedPublish = (...args) => publish(normalize(args[0]), ...args.slice(1));
       return normalize(await converter.convert.call(this, model, msg, wrappedPublish, options, meta));
     },

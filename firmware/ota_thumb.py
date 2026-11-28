@@ -362,7 +362,7 @@ def run(data,symbols,name,ota_layout):
     assert m.off() and not m.timer_runs and not m.erases
     assert m.get(symbols['authorize'])==symbols['ota_authorize']|1,'OTA backend policy not connected'
     if name=='busy_reject':
-        m.put(symbols['mounting_report'],0xa7)
+        packet(m,base.Frame(0x79,2,bytes.fromhex('07090001')))
         until(m,lambda:len(m.timer_runs)==1 and not m.off())
         packet(m,base.Frame(0x80,2,bytes.fromhex('40000001')))
         index,ack=wait_frame(m,lambda f:f.kind==3 and f.sequence==0x80)
@@ -370,7 +370,7 @@ def run(data,symbols,name,ota_layout):
         assert not m.get(symbols['ota_owned'])&255 and not m.erases
         packet(m,base.Frame(0x81,2,bytes.fromhex('07030000')))
         until(m,lambda:m.off() and m.motor_report()[4]==1)
-        # This scenario intentionally ran a modeled mounting movement.
+        # This scenario intentionally ran a modeled calibration movement.
         old=m.timer_runs;m.timer_runs=[]
         result=m.ota_checks();m.timer_runs=old
         result.update(busy_initial_rejected=True,modeled_motor_runs=len(old))

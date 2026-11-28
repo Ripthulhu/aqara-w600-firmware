@@ -31,6 +31,9 @@ function session(retained = state) {
   let current = {...retained};
   const native = {fromZigbee: [{convert(model, msg) {
     const result = {};
+    if (msg.data[0x0271] !== undefined) {
+      result.system_mode = msg.data[0x0271] === 0 ? 'off' : 'heat';
+    }
     if (msg.data[0x0360] !== undefined) {
       result.position = msg.data[0x0360];
       result.running_state = result.position > 0 ? 'heat' : 'idle';
@@ -204,6 +207,17 @@ test('successful confirmation respects Off without inventing a heating request',
   assert.equal(confirmed.calibrated, 'ready');
   assert.equal(confirmed.position, 50);
   assert.equal(confirmed.running_state, 'idle');
+});
+
+test('Off stays idle through closing reports, and a new Heat report restores activity', async () => {
+  const receive = session({...state, ...CUSTOM, system_mode: 'heat'});
+  assert.equal((await receive({[0x0271]: 0})).running_state, 'idle');
+  for (const position of [24, 17, 8, 0]) {
+    const closed = await receive({[0x0360]: position});
+    assert.equal(closed.position, position);
+    assert.equal(closed.running_state, 'idle');
+  }
+  assert.equal((await receive({[0x0271]: 1, [0x0360]: 12})).running_state, 'heat');
 });
 
 test('a delayed startup marker requires a new calibration after it arrives', async () => {

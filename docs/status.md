@@ -4,10 +4,11 @@
   bootloader and Zigbee radio 48.
 - **Starting firmware:** stock `0.0.0_2848`. Other hardware and stock versions
   have not been tested.
-- **Control:** separate room-temperature input. The head starts Off after a restart
-  and needs a mounted calibration before accepting Heat. Saved setpoints and
-  sensor selection are restored. Install the reference-status converter
-  so unknown travel is not shown as an old valid position.
+- **Control:** separate room-temperature input. The head starts Off after a
+  restart. Controller 55 can restore a valid stopped position after its own
+  recovery reset; otherwise it needs mounted calibration before accepting Heat.
+  Saved setpoints and sensor selection are restored. Install the reference-status
+  converter so unknown travel is not shown as an old valid position.
 - **OTA:** stock-to-custom installation has been tested. Custom controllers 46
   and later support subsequent OTA updates. Our controllers 43–45 had an
   update-check bug and need one wired update; Aqara's stock firmware is unaffected.

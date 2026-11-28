@@ -20,6 +20,7 @@ enum w600_control_error {
     W600_CONTROL_NO_MOTION, W600_CONTROL_ENDPOINT, W600_CONTROL_POSITION,
     W600_CONTROL_TOKEN, W600_CONTROL_DRIVER
 };
+enum { W600_MODE_RESTORED = 2 };
 struct w600_endpoint {
     uint16_t target_raw, external_temp_raw;
     uint8_t known, external_use;
@@ -32,7 +33,8 @@ struct w600_endpoint {
     uint32_t external_updates, control_updates;
     uint16_t requested_opening;
     uint8_t mode, control_error;
-    bool moving, mode_known;
+    bool moving;
+    uint8_t mode_known; /* 0: unknown; 1: active; W600_MODE_RESTORED: Off, awaiting a mode write. */
     bool child_locked, mode_rejected;
 };
 

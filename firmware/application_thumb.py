@@ -441,14 +441,15 @@ def main():
     path=out/"application-thumb-results.json"
     previous=json.loads(path.read_text()) if path.exists() else {}
     cases=previous.get("cases",{}) if previous.get("bin_sha256")==manifest["bin_sha256"] and previous.get("model_sources")==sources else {}
-    scenarios=tuple(sys.argv[2:]) or SCENARIOS
-    assert all(scenario in SCENARIOS for scenario in scenarios)
+    available=tuple(s for s in SCENARIOS if not s.startswith("mount_") or "mounting_report" in manifest["symbols"])
+    scenarios=tuple(sys.argv[2:]) or available
+    assert all(scenario in available for scenario in scenarios)
     with ProcessPoolExecutor(max_workers=3,mp_context=get_context("spawn")) as pool:
         results=pool.map(run,repeat(data),repeat(manifest["symbols"]),scenarios)
         for scenario,result in zip(scenarios,results):
             cases[scenario]=result
             print("PASS FLASH application actual-linked",scenario,flush=True)
-            path.write_text(json.dumps({"complete":set(SCENARIOS)<=set(cases),
+            path.write_text(json.dumps({"complete":set(available)<=set(cases),
                 "bin_sha256":manifest["bin_sha256"],"model_sources":sources,
                 "hardware_tested":False,"bootloader_emulated":False,"cases":cases},indent=2)+"\n")
 

@@ -62,7 +62,7 @@ static struct w600_buttons button;
 volatile struct app_report app_report __attribute__((section(".appreport"),used));
 #ifdef W600_FLASH_APPLICATION
 /* Survives SYSRESETREQ, not a setting or a substitute for a position reference. */
-static volatile uint32_t recovery[2] __attribute__((section(".recovery"),used));
+static volatile uint32_t recovery[6] __attribute__((section(".recovery"),used));
 #define W600_RECOVERY_MAGIC 0x57365243u
 #endif
 static volatile uint32_t app_ticks;
@@ -165,7 +165,9 @@ _Static_assert(sizeof(probe_report)<=512,"Raw bench report slot");
 static struct w600_motor_service motor;
 #ifdef W600_FLASH_APPLICATION
 static struct w600_valve_calibration valve;
+#ifdef W600_MOUNT_BENCH
 volatile struct w600_mount_report mounting_report;
+#endif
 static uint32_t valve_reported;
 static uint32_t valve_reported_at;
 static bool valve_source_reported_known;
@@ -460,7 +462,20 @@ static void fatal(uint32_t error,uint32_t radio_error)
 #endif
     ) {
         recovery[1]=error|(radio_error<<8);
+        recovery[2]=0;
+        /* Only a settled estimate can cross the reset. Never synthesize an end stop. */
+        if (valve.calibration_applied && valve.position.valid && !valve.position.active &&
+            !valve.moving && !valve.motion_error && !motor.error && !motor.cleanup_failed &&
+            motor.stop_confirmed && !motor.owned && !motor.board.owned &&
+            !radio.endpoint.calibration_busy && !radio.endpoint.calibration_pending &&
+            !radio.endpoint.cancel_calibration && !display_failure_handled) {
+            recovery[2]=valve.position.opening_ticks;
+            recovery[3]=valve.position.closing_ticks;
+            recovery[4]=valve.position.position_ppm;
+            recovery[5]=~(recovery[2]^recovery[3]^recovery[4]);
+        }
         recovery[0]=W600_RECOVERY_MAGIC;
+        RCC->CSR2|=RCC_CSR2_RMVF;
         NVIC_SystemReset();
     }
 #endif
@@ -561,6 +576,17 @@ void w600_app_main(void)
 #ifdef W600_FLASH_APPLICATION
     if (!w600_valve_calibration_init(&valve,&motor,&radio.endpoint)) fatal(13,0);
     if (!w600_settings_app_init(&radio.endpoint,&app_ticks)) fatal(15,0);
+    uint32_t opening=recovery[2], closing=recovery[3], position=recovery[4];
+    recovery[2]=0; /* One boot only; never reuse after another reset. */
+    if (recovery[0]==W600_RECOVERY_MAGIC && (RCC->CSR2>>24)==(RCC_CSR2_SW_RSTF>>24) &&
+        position<=MOTOR_POSITION_FULL &&
+        opening-20000u<=429000u && closing-20000u<=429000u &&
+        recovery[5]==~(opening^closing^position) &&
+        motor_position_reference(&valve.position,opening,closing,0)) {
+        valve.position.position_ppm=position;
+        valve.calibration_applied=true;
+        radio.endpoint.mode_known=W600_MODE_RESTORED;
+    }
 #ifdef W600_OTA_RECEIVER
     if(!w600_ota_flash_init(&app_ticks,ota_authorize,NULL))fatal(18,0);
     w600_ota_init(&ota,&ota_ops,NULL);radio.ota=&ota;
@@ -633,7 +659,9 @@ void w600_app_main(void)
 #ifdef W600_OTA_RECEIVER
         if(!ota_owned) {
 #endif
+#ifdef W600_MOUNT_BENCH
             w600_valve_mounting_poll(&valve,control_ticks,sensor_busy,&mounting_report);
+#endif
             w600_valve_calibration_poll(&valve,control_ticks,sensor_busy);
 #ifdef W600_OTA_RECEIVER
         }
@@ -642,7 +670,7 @@ void w600_app_main(void)
         uint32_t valve_state=(uint32_t)radio.endpoint.calibrated |
             (uint32_t)radio.endpoint.calibration_busy<<1 |
             (uint32_t)radio.endpoint.moving<<2 | (uint32_t)radio.endpoint.opening_known<<3 |
-            (uint32_t)radio.endpoint.mode<<4 | (uint32_t)radio.endpoint.mode_known<<6 |
+            (uint32_t)radio.endpoint.mode<<4 | (uint32_t)(radio.endpoint.mode_known!=0)<<6 |
             (uint32_t)radio.endpoint.external_use<<7 |
             (uint32_t)radio.endpoint.calibration_error<<8 |
             (uint32_t)radio.endpoint.control_error<<16 |
@@ -708,7 +736,7 @@ void w600_app_main(void)
 #ifdef W600_FLASH_APPLICATION
             vbat_abort(app_ticks);
 #endif
-            if (motor.phase!=W600_MOTOR_DONE && motor.phase!=W600_MOTOR_FAILED)
+            if (motor.phase>=W600_MOTOR_PREPARING && motor.phase<=W600_MOTOR_RESTORING)
                 w600_motor_service_abort(&motor);
             w600_motor_service_poll(&motor);
             motor_publish();
