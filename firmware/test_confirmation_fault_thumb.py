@@ -80,6 +80,8 @@ def stopped(m):
 def run(data, symbols, layout, scenario):
     actions = {"candidate_rest": 1, "backoff_rest": 2, "confirmed_home": 4}[scenario]
     m = ConfirmationCore(data, symbols)
+    if scenario != "confirmed_home":
+        app.previous_display_recovery(m)  # Persistent fault must abort the interrupted calibration.
     m.boot()
     app.until(m, lambda: m.display_report()[3:5] == (1, 1))
     m.rx.extend(app.base.encode(app.base.Frame(0x60, 2, bytes.fromhex("07090001"))))

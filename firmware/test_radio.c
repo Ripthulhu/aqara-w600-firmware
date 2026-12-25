@@ -48,7 +48,7 @@ void radio_test_tdr(uint8_t byte)
     if(auto_tc) uart.ISR|=USART_ISR_TC;
     if(output_size>=stall_after) uart.ISR&=~(uint32_t)USART_ISR_TXE;
     if(fail_tdr_at && output_size==fail_tdr_at) {
-        uart.ISR|=8; w600_radio_irq(&r,r.last_now);
+        r.error=W600_RADIO_UART; /* Hard failure during TX, not a bad RX byte. */
     }
 }
 void radio_test_icr(uint32_t bits) { uart.ISR&=~bits; }
@@ -230,10 +230,10 @@ int main(void)
     setup(0); for(unsigned i=0;i<512;++i) byte_irq(0,0);
     poll(0); assert(r.rx_tail==W600_RADIO_POLL_BYTES && !r.rx_frame_count); ++cases;
     setup(0); for(unsigned i=0;i<513;++i) byte_irq(0,0);
-    assert(r.error==W600_RADIO_RX_OVERFLOW && rdr_count==513);
-    assert(!w600_radio_poll(&r,1) && !uart.CR1); ++cases;
+    assert(r.rx_lost==W600_RADIO_RX_OVERFLOW && rdr_count==513);
+    assert(!w600_radio_poll(&r,1) && r.error==W600_RADIO_RX_OVERFLOW && !uart.CR1); ++cases;
     setup(0); uart.ISR|=8; byte_irq(0xaa,0);
-    assert(r.uart_errors==8 && r.error==W600_RADIO_UART && !(uart.ISR&15));
+    assert(r.uart_errors==8 && r.rx_lost==W600_RADIO_UART && !(uart.ISR&15));
     assert(!w600_radio_poll(&r,1) && r.error==W600_RADIO_UART); ++cases;
     setup(0); byte_irq(0x55,0); poll(0); assert(r.decoder.used==1);
     assert(!w600_radio_request_pairing(&r,1)); poll(100);
@@ -295,7 +295,31 @@ int main(void)
     setup(0); w600_radio_stop(&r); uart.CR1=13; uart.CR3=0; radio_test_mask=0;
     assert(!w600_radio_init(&r,0) && r.error==W600_RADIO_CONTEXT); ++cases;
     setup(0); w600_radio_stop(&r); uart.CR1=13; uart.CR3=0; uart.ISR|=8; radio_test_mask=1;
-    assert(!w600_radio_init(&r,0) && r.error==W600_RADIO_UART); ++cases;
+    uart.ISR|=USART_ISR_RXNE; rdr=0x55;
+    assert(w600_radio_init(&r,0) && r.rx_lost && r.uart_errors==8 && rdr_count==1);
+    radio_test_mask=0; r.allow_resync=true;
+    poll(5); assert(!r.rx_lost && !r.decoder.used && !r.error);
+    inject(&target,6); idle(6); assert(r.tx_reply_count==1 && r.last_command_reply_at>=6); ++cases;
+    for(unsigned flags=1;flags<=8;flags<<=1) {
+        setup(0xfffffff0u); r.allow_resync=true;
+        uint8_t bytes[W600_MAX_FRAME]; size_t n=wire(&target,bytes);
+        for(size_t i=0;i<6;++i) byte_irq(bytes[i],0xfffffff1u);
+        poll(0xfffffff1u); assert(r.decoder.used);
+        uart.ISR|=flags;
+        for(size_t i=6;i<n;++i) byte_irq(bytes[i],0xfffffff2u);
+        poll(0xfffffff3u); assert(!r.decoder.used && r.rx_tail==r.rx_head && r.rx_lost);
+        /* Even a valid-looking suffix inside the interrupted burst is discarded. */
+        inject(&target,0xfffffffeu); poll(2);
+        assert(r.rx_lost && !r.rx_frame_count && !r.endpoint.known && !output_size);
+        poll(3); assert(!r.rx_lost && r.partial_reset_count==1 && !r.error);
+        inject(&target,4); idle(4);
+        assert(r.tx_reply_count==1 && r.endpoint.target_raw==2100 && !radio_test_mask); ++cases;
+    }
+    setup(0); r.allow_resync=true;
+    inject(&target,0);
+    for(unsigned i=0;i<513;++i) byte_irq(0,0);
+    poll(5); assert(!r.rx_lost && !r.rx_frame_count && !r.endpoint.known && !output_size);
+    inject(&read,6); idle(6); assert(r.tx_reply_count==1 && !r.error); ++cases;
     setup(0); ignore_low=1; assert(w600_radio_request_pairing(&r,0));
     assert(!w600_radio_poll(&r,0) && r.error==W600_RADIO_CONTEXT && !output_size); ++cases;
     setup(0); assert(w600_radio_request_pairing(&r,0)); poll(0); ignore_high=1;
@@ -441,6 +465,10 @@ int main(void)
     setup(0);r.endpoint.calibration_pending=true;
     assert(w600_radio_report_control(&r));idle(0);
     assert(!output_size);++cases;
+    r.endpoint.control_error=W600_CONTROL_RELEARNING;
+    assert(w600_radio_report_control(&r));idle(10);first=output_frame(0);
+    assert(first.kind==5 && first.length==5 &&
+        !memcmp(first.payload,(uint8_t[]){7,0x1c,3,0xff,0xfe},5));++cases;
     setup(0);r.endpoint.calibration_busy=true;
     r.endpoint.mode_known=true;r.endpoint.known=W600_KNOWN_EXTERNAL_USE;r.endpoint.external_use=1;
     assert(w600_radio_report_control(&r));idle(0);first=output_frame(0);

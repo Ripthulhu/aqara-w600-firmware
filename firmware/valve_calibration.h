@@ -11,13 +11,13 @@ struct w600_valve_calibration {
     struct w600_motor_service *motor;
     struct w600_endpoint *endpoint;
     uint32_t started_token, samples, final_on;
-    uint32_t move_budget, move_samples, external_updates, external_at;
+    uint32_t move_budget, last_motion_on, external_updates, external_at;
     uint32_t control_updates, last_move_at;
     uint16_t move_target;
     uint8_t motion_error;
     bool endpoint_qualified, calibration_applied;
     bool external_seen, moving, move_stopping, interrupted_move, saw_motion, have_move;
-    bool calibration_preparing;
+    bool calibration_preparing, relearning, recovery_used;
 };
 
 enum w600_mount_state { W600_MOUNT_IDLE, W600_MOUNT_ACTIVE, W600_MOUNT_RETRACTED,

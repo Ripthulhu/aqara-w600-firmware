@@ -25,7 +25,7 @@ STAGE_END=STAGE+0xce00
 MARKER=0x08001e00
 SCENARIOS=('receive_auth_denied','traffic','power_cut','bad_header','duplicate',
            'timeout','busy_reject','display_timeout','radio_abort','uncertain_marker','failure_transport',
-           'header_transport','body_transport','body_transport_uncertain_marker','receive_valid')
+           'header_transport','body_transport','body_transport_uncertain_marker','receive_valid','display_fault_ota')
 
 
 def parse_ota_fields(text):
@@ -356,11 +356,16 @@ def recover_failure(m,data,symbols,transport_failure=False):
 
 def run(data,symbols,name,ota_layout):
     assert name in SCENARIOS
-    m=(SuccessfulOtaCore if name=='receive_valid' else OtaCore)(data,symbols,name)
+    m=(SuccessfulOtaCore if name in ('receive_valid','display_fault_ota') else OtaCore)(data,symbols,name)
+    if name=='display_fault_ota': app.previous_display_recovery(m)
     m.boot()
     until(m,lambda:m.virtual_us>=1800000 and m.display_report()[2]==0)
     assert m.off() and not m.timer_runs and not m.erases
     assert m.get(symbols['authorize'])==symbols['ota_authorize']|1,'OTA backend policy not connected'
+    if name=='display_fault_ota':
+        m.put(service.display.UART2+0x0c,2499)
+        until(m,lambda:m.get(symbols['display_failure_handled']) and m.display_report()[6]==1)
+        assert m.off() and not m.timer_runs and m.get(service.RCC+0x34)==0x40000
     if name=='busy_reject':
         packet(m,base.Frame(0x79,2,bytes.fromhex('07090001')))
         until(m,lambda:len(m.timer_runs)==1 and not m.off())
@@ -408,7 +413,7 @@ def run(data,symbols,name,ota_layout):
             return dict(transport_fault_with_uncertain_marker_prevents_reset=True,
                         motor_off=True,flash_unchanged=True)
         return recover_failure(m,data,symbols,transport_failure=True)
-    if name=='receive_valid':
+    if name in ('receive_valid','display_fault_ota'):
         revision=m.get(symbols['w600_ota_identity']+20)+1
         image,header=image_and_header();image=bytearray(image)
         image[-64:]=struct.pack('<16s4I32s',MAGIC,1,revision,0,1,bytes(32))

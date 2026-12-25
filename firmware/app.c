@@ -64,6 +64,7 @@ volatile struct app_report app_report __attribute__((section(".appreport"),used)
 /* Survives SYSRESETREQ, not a setting or a substitute for a position reference. */
 static volatile uint32_t recovery[6] __attribute__((section(".recovery"),used));
 #define W600_RECOVERY_MAGIC 0x57365243u
+static bool recovery_rearmed;
 #endif
 static volatile uint32_t app_ticks;
 static uint8_t button_inputs(uint32_t a,uint32_t b)
@@ -111,6 +112,17 @@ static uint8_t button_poll(uint32_t now, int pressed_mask)
         (void)w600_radio_report_target(&radio);
     return events;
 }
+
+#if defined(W600_FLASH_APPLICATION) || defined(W600_APP_HOST_TEST)
+/* Repeat a settled position on an ordinary wake, even if its value hasn't
+ * changed. Bits 0..3: calibrated, busy, moving, position known. */
+static bool position_due(uint32_t state,uint32_t elapsed,bool blocked)
+{
+    /* A restarted coordinator must see real progress before accepting Ready. */
+    if (((state>>16)&15u)==W600_CONTROL_RELEARNING) return elapsed>=60000u;
+    return !blocked && (state&0x000fff0fu)==9u && elapsed>=240000u;
+}
+#endif
 
 #ifndef W600_APP_HOST_TEST
 #include "ciu32l071.h"
@@ -197,7 +209,7 @@ static struct w600_temperature_adc temperature;
 static uint32_t temperature_last_attempt;
 static bool temperature_started, temperature_valid;
 #ifdef W600_FLASH_APPLICATION
-static bool app_idle_ready(void)
+static bool app_idle_ready(bool light_sleep)
 {
     return motor_power_ready && motor.stop_confirmed && !motor.owned &&
         !motor.board.owned && !motor.cleanup_failed &&
@@ -206,10 +218,11 @@ static bool app_idle_ready(void)
         !radio.endpoint.moving && !temperature.owned && !temperature.board.owned &&
         !temperature.cleanup_failed && vbat_idle() &&
         !(temperature.phase>=W600_TADC_INIT && temperature.phase<=W600_TADC_CLEANUP) &&
-        !display_failure_handled && display.phase==W600_DISPLAY_TX_IDLE &&
+        (display_failure_handled ? light_sleep && app_report.reserved[6] :
+                                   display.phase==W600_DISPLAY_TX_IDLE) &&
         radio.tx_phase==W600_RADIO_IDLE && !radio.reply_pending && !radio.management_pending &&
         !radio.temperature_pending && !radio.control_pending && !radio.target_pending &&
-        radio.rx_head==radio.rx_tail && !radio.decoder.used;
+        !radio.rx_lost && radio.rx_head==radio.rx_tail && !radio.decoder.used;
 }
 #ifdef W600_OTA_RECEIVER
 static bool ota_quiesce(void *context)
@@ -218,10 +231,18 @@ static bool ota_quiesce(void *context)
     if(!motor_power_ready || !motor.stop_confirmed || motor.owned || motor.board.owned ||
        motor.cleanup_failed || radio.endpoint.calibration_busy || radio.endpoint.moving ||
        radio.endpoint.calibration_pending || temperature.owned || temperature.board.owned ||
-       temperature.cleanup_failed || !vbat_idle() || sleep_clock.owned || display_failure_handled ||
-       display.phase!=W600_DISPLAY_TX_IDLE || radio.tx_phase!=W600_RADIO_IDLE ||
+       temperature.cleanup_failed || !vbat_idle() || sleep_clock.owned ||
+       (display_failure_handled ? !app_report.reserved[6] : display.phase!=W600_DISPLAY_TX_IDLE) ||
+       radio.tx_phase!=W600_RADIO_IDLE ||
        (temperature.phase>=W600_TADC_INIT && temperature.phase<=W600_TADC_CLEANUP))return false;
-    if(!ota_owned && !w600_ota_flash_set_workspace(w600_settings_app_ota_takeover()))return false;
+    if(!ota_owned) {
+        if(display_failure_handled && RCC->APB1EN!=RCC_APB1EN_UART3EN)return false;
+        if(!w600_ota_flash_set_workspace(w600_settings_app_ota_takeover()))return false;
+        if(display_failure_handled) {
+            /* Released display, transmitter off. Match the flash worker's clock profile. */
+            RCC->APB1EN|=RCC_APB1EN_UART2EN; __DSB();
+        }
+    }
     ota_owned=true;
     radio.endpoint.control_enabled=false;radio.endpoint.mode=0;radio.endpoint.mode_known=true;
     radio.endpoint.cancel_calibration=true;
@@ -372,7 +393,7 @@ static void vbat_publish(void)
 static void vbat_poll(uint32_t now)
 {
     /* One diagnostic acquisition per boot; it is not yet public battery data. */
-    if (!vbat_attempted && now>=1500u && !sleep_clock.owned && app_idle_ready()) {
+    if (!vbat_attempted && now>=1500u && !sleep_clock.owned && app_idle_ready(false)) {
         vbat_attempted=true;
         (void)w600_vbat_adc_begin(&vbat,now);
     }
@@ -455,8 +476,8 @@ static void fatal(uint32_t error,uint32_t radio_error)
     app_report.stage=0xe0; app_report.error=error;
     app_report.motor_disabled=stopped; app_report.radio_error=radio_error;
 #ifdef W600_FLASH_APPLICATION
-    if (stopped && (error==7u || error==16u || error==17u) &&
-        recovery[0]!=W600_RECOVERY_MAGIC && !(FLASH->SR&0x10000u)
+    if (stopped && (error==7u || error==11u || error==16u || error==17u) &&
+        (recovery[0]!=W600_RECOVERY_MAGIC || recovery_rearmed) && !(FLASH->SR&0x10000u)
 #ifdef W600_OTA_RECEIVER
         && !ota_owned
 #endif
@@ -553,8 +574,13 @@ void w600_app_main(void)
 #endif
 #ifdef W600_DISPLAY_BENCH
     if (!w600_display_board_init() || !w600_display_tx_init(&display,0)) {
-        (void)w600_display_board_stop();
-        fatal(11,0);
+        app_report.reserved[6]=w600_display_board_stop();
+#ifdef W600_FLASH_APPLICATION
+        if (recovery[0]==W600_RECOVERY_MAGIC && app_report.reserved[6])
+            display_failure_handled=1;
+        else
+#endif
+            fatal(11,display.error);
     }
     display_publish();
 #endif
@@ -612,7 +638,7 @@ void w600_app_main(void)
         uint32_t mask=__get_PRIMASK(); __disable_irq();
         uint32_t now=app_ticks;
 #ifdef W600_FLASH_APPLICATION
-        if (sleep_clock.owned && (!app_idle_ready() ||
+        if (sleep_clock.owned && (!app_idle_ready(false) ||
             (sleep_clock.arming && w600_stop_bench_enable!=1u))) {
             if (!w600_sleep_clock_cancel(&sleep_clock)) fatal(16,0);
             sleep_clock_attempt_at=now;
@@ -649,6 +675,9 @@ void w600_app_main(void)
         sensor_busy|=ota_owned;
 #endif
         if (display_failure_handled) {
+            valve.motion_error=W600_CONTROL_DRIVER;
+            radio.endpoint.control_enabled=false;
+            radio.endpoint.mode=0;
             radio.endpoint.calibration_pending=false;
             radio.endpoint.cancel_calibration=true;
         }
@@ -676,10 +705,12 @@ void w600_app_main(void)
             (uint32_t)radio.endpoint.control_error<<16 |
             (uint32_t)radio.endpoint.opening_permille<<20;
         bool source_known=(radio.endpoint.known&W600_KNOWN_EXTERNAL_USE)!=0;
-        if ((valve_state!=valve_reported || source_known!=valve_source_reported_known) &&
+        uint32_t report_age=now-valve_reported_at;
+        if ((valve_state!=valve_reported || source_known!=valve_source_reported_known ||
+             position_due(valve_state,report_age,ota_owned || radio.endpoint.calibration_pending)) &&
             (!radio.endpoint.moving || source_known!=valve_source_reported_known ||
              ((valve_state^valve_reported)&0x000fffffu) ||
-             (uint32_t)(now-valve_reported_at)>=1000u) && w600_radio_report_control(&radio)) {
+             report_age>=1000u) && w600_radio_report_control(&radio)) {
             valve_reported=valve_state; valve_reported_at=now;
             valve_source_reported_known=source_known;
         }
@@ -727,6 +758,12 @@ void w600_app_main(void)
         uint32_t now=app_ticks;
         if (!motor_off()) fatal(6,0);
 #endif
+#ifdef W600_FLASH_APPLICATION
+        /* During motion or OTA, transport loss must still use the full
+         * stop/abort path. A damaged idle command only needs a clean RX gap. */
+        radio.allow_resync=motor.stop_confirmed && !motor.owned && !motor.board.owned &&
+            !radio.endpoint.calibration_busy && !ota_owned;
+#endif
         if (!w600_radio_poll(&radio,now)) {
 #ifdef W600_OTA_RECEIVER
             ota_failed_restart(now,true);
@@ -772,8 +809,14 @@ void w600_app_main(void)
 #ifdef W600_OTA_RECEIVER
             !ota_owned &&
 #endif
-            !display_poll(app_ticks,button_events) && !display_failure_handled) {
+            !display_failure_handled && !display_poll(app_ticks,button_events)) {
             uint32_t saved=__get_PRIMASK(); __disable_irq();
+#ifdef W600_FLASH_APPLICATION
+            /* A reset revalidates the shared clocks and reinitializes UART2.
+             * fatal proves the bridge is off; interrupted motion is never retained. */
+            if ((recovery[0]!=W600_RECOVERY_MAGIC || recovery_rearmed) && !(FLASH->SR&0x10000u))
+                fatal(11,display.error);
+#endif
 #ifdef W600_MOTOR_SERVICE
             temperature_abort(app_ticks);
 #ifdef W600_FLASH_APPLICATION
@@ -807,11 +850,15 @@ void w600_app_main(void)
         (void)button_events;
 #endif
 #ifdef W600_FLASH_APPLICATION
-        bool settings_ready=app_idle_ready() && !sleep_clock.owned;
+        bool settings_ready=app_idle_ready(false) && !sleep_clock.owned;
 #ifdef W600_OTA_RECEIVER
         settings_ready&=!ota_owned;
 #endif
         w600_settings_app_poll(&radio.endpoint,app_ticks,settings_ready);
+        /* A fresh, completed command reply after a minute of uptime and
+         * a clean stop earn another reset. Do not retry STOP on this boot. */
+        if (settings_ready && radio.last_command_reply_at>=60000u)
+            recovery_rearmed=true;
 #endif
         app_report.tick=now;
         app_report.reply_count=radio.tx_reply_count;
@@ -823,7 +870,7 @@ void w600_app_main(void)
 #ifdef W600_OTA_RECEIVER
             !ota_owned &&
 #endif
-            recovery[0]!=W600_RECOVERY_MAGIC && app_idle_ready() && sleep_clock.phase==W600_SC_OFF &&
+            recovery[0]!=W600_RECOVERY_MAGIC && app_idle_ready(false) && sleep_clock.phase==W600_SC_OFF &&
             (!sleep_clock_attempted || (uint32_t)(app_ticks-sleep_clock_attempt_at)>=1000u)) {
             sleep_clock_attempted=true; sleep_clock_attempt_at=app_ticks;
             (void)w600_sleep_clock_begin(&sleep_clock,&app_ticks);
@@ -832,7 +879,7 @@ void w600_app_main(void)
 #ifdef W600_OTA_RECEIVER
             !ota_owned &&
 #endif
-            w600_stop_bench_enable==1u && app_idle_ready() && display_target==0x10000u &&
+            w600_stop_bench_enable==1u && app_idle_ready(false) && display_target==0x10000u &&
             !pressed && (uint32_t)(app_ticks-display_activity_at)>=10000u &&
             /* PA10 can go high again before the first UART byte arrives. */
             (!stop_report.radio_wakes || (uint32_t)(app_ticks-stop_report.last_radio_at)>=50u)) {
@@ -844,7 +891,7 @@ void w600_app_main(void)
                 if (!w600_sleep_clock_cancel(&sleep_clock) || result==W600_STOP_FAILED) fatal(17,stop_report.error);
             }
         }
-        if (app_idle_ready()) (void)w600_app_idle();
+        if (app_idle_ready(true)) (void)w600_app_idle();
         __set_PRIMASK(idle_mask);
 #endif
     }

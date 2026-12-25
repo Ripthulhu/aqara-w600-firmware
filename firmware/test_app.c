@@ -40,6 +40,16 @@ static void press(uint32_t now)
 int main(void)
 {
     _Static_assert(sizeof(struct w600_endpoint)==36,"Keep radio endpoint layout");
+    assert(!position_due((W600_CONTROL_RELEARNING<<16)|2u,59999u,false));
+    assert(position_due((W600_CONTROL_RELEARNING<<16)|2u,60000u,false));
+    for(unsigned flags=0;flags<16;flags++) {
+        uint32_t state=(1000u<<20)|0xf0u|flags;
+        assert(!position_due(state,239999u,false));
+        assert(position_due(state,240000u,false)==(flags==9));
+        assert(!position_due(state,240000u,true));
+        assert(!position_due(state|0x100u,240000u,false));
+        assert(!position_due(state|0x10000u,240000u,false));
+    }
     assert(button_inputs(UINT32_MAX,UINT32_MAX)==0);
     assert(button_inputs(UINT32_MAX,UINT32_MAX^(1u<<1))==W600_BUTTON_DECREASE);
     assert(button_inputs(UINT32_MAX^(1u<<2),UINT32_MAX)==W600_BUTTON_INCREASE);

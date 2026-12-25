@@ -38,20 +38,39 @@ static void publish(struct w600_valve_calibration *c)
 {
     struct w600_endpoint *e=c->endpoint;
     e->calibration_busy=live(c) || c->calibration_preparing;
+    if (c->relearning) {
+        if (e->calibration_pending || e->calibration_busy)
+            e->control_error=W600_CONTROL_RELEARNING;
+        else {
+            c->relearning=false;
+            if (e->control_error==W600_CONTROL_RELEARNING) e->control_error=0;
+        }
+    }
     e->calibration_error=(uint8_t)c->sequence.error;
     e->calibrated=c->calibration_applied;
-    e->opening_known=c->position.valid;
+    /* A timer advancing during startup is not evidence that the shaft turned. */
+    e->opening_known=c->position.valid && (!c->moving || c->saw_motion);
     if (e->opening_known) e->opening_permille=(uint16_t)(c->position.position_ppm/1000u);
     if (c->motor->error || c->motor->cleanup_failed) e->control_enabled=false;
 }
 static void movement_fail(struct w600_valve_calibration *c,uint8_t error)
 {
     if (!c->motion_error) c->motion_error=error;
+    c->endpoint->control_error=c->motion_error;
     if (c->motor->phase>=W600_MOTOR_PREPARING && c->motor->phase<=W600_MOTOR_RESTORING)
         w600_motor_service_abort(c->motor);
     motor_position_invalidate(&c->position);
     c->calibration_applied=false; c->moving=false;
     c->endpoint->moving=false;
+    /* Stop first. Only ordinary, requested heating with clean driver shutdown
+     * may initiate a reference search. Off and hardware faults never open it. */
+    struct w600_endpoint *e=c->endpoint;
+    if ((error==W600_CONTROL_ENDPOINT || error==W600_CONTROL_NO_MOTION) &&
+        !c->recovery_used && e->mode==1 && e->requested_opening && !c->interrupted_move &&
+        e->control_enabled && stopped(c->motor)) {
+        c->relearning=true; c->recovery_used=true;
+        e->calibration_pending=true;
+    }
 }
 static uint16_t requested(struct w600_valve_calibration *c,uint32_t now)
 {
@@ -81,18 +100,19 @@ static void __attribute__((noinline)) movement_poll(struct w600_valve_calibratio
     e->requested_opening=target;
     if (c->motion_error) { e->control_error=c->motion_error; return; }
     if (c->moving) {
+        c->last_move_at=now;
         struct w600_motor_time t;
         if (!w600_motor_service_time(m,&t)) { movement_fail(c,W600_CONTROL_DRIVER); return; }
         uint32_t token=c->position.token;
-        if (m->samples!=c->move_samples) {
-            c->move_samples=m->samples;
-            if (m->samples>1 && m->last_mv>=MOTOR_HOMING_MOTION_MIN_MV) c->saw_motion=true;
-        }
         if (m->homing.state==MOTOR_HOMING_ENDPOINT_OBSERVED) {
             bool expected=(c->move_target==0 && m->direction==2) ||
                           (c->move_target==1000 && m->direction==1);
-            if (!expected) { movement_fail(c,W600_CONTROL_ENDPOINT); return; }
             if (m->phase!=W600_MOTOR_DONE) return;
+            /* A stall in the right direction is not necessarily the end stop.
+             * Reject a stop missing more than a quarter of the planned travel. */
+            if (!expected || t.on_lower*4u<c->move_budget*3u) {
+                movement_fail(c,W600_CONTROL_ENDPOINT); return;
+            }
             motor_position_invalidate(&c->position);
             if (!motor_position_reference(&c->position,c->position.opening_ticks,
                     c->position.closing_ticks,c->move_target)) {
@@ -100,6 +120,14 @@ static void __attribute__((noinline)) movement_poll(struct w600_valve_calibratio
             }
         } else {
             uint32_t accounted=t.on_lower;
+            /* The driver qualifies 11 consecutive moving samples over 200 ms.
+             * Allow the calibration probe's startup interval, then require
+             * rotation within the last 200 ms of energized time. */
+            if (m->samples>1 && m->last_mv>=MOTOR_HOMING_MOTION_MIN_MV)
+                c->last_motion_on=t.sample_on_lower;
+            bool qualified=m->homing.state==MOTOR_HOMING_SEEK_ENDPOINT;
+            bool lost=qualified ? accounted-c->last_motion_on>2000u : accounted>=policy.probe_on_ticks;
+            c->saw_motion=qualified && !lost;
             uint32_t full=c->position.direction==MOTOR_POSITION_OPENING ?
                 c->position.opening_ticks : c->position.closing_ticks;
             /* The3ms sensing lead plus polling/quantization can cross a full-stroke budget.
@@ -120,18 +148,27 @@ static void __attribute__((noinline)) movement_poll(struct w600_valve_calibratio
             uint16_t difference=target>c->move_target ? target-c->move_target : c->move_target-target;
             bool interrupted=target!=c->move_target && (changed || !target || difference>=50);
             if (target==c->move_target) c->control_updates=e->control_updates;
-            if (!c->move_stopping && (t.on_lower>=c->move_budget || interrupted) &&
+            if (!c->move_stopping && (t.on_lower>=c->move_budget || interrupted || lost) &&
                 m->phase>=W600_MOTOR_PREPARING && m->phase<=W600_MOTOR_RESTORING) {
                 c->move_stopping=true;
                 c->interrupted_move=interrupted;
                 if (!w600_motor_service_finish(m)) { movement_fail(c,W600_CONTROL_DRIVER); return; }
             }
             if (m->phase!=W600_MOTOR_DONE) return;
-            if (!c->saw_motion && !(c->interrupted_move && t.on_lower<200u)) {
-                movement_fail(c,W600_CONTROL_NO_MOTION); return;
+            if (!c->saw_motion) {
+                /* Short trims may end before a full dwell. Require a live
+                 * streak at stop, never a remembered startup spike. */
+                if (c->interrupted_move && t.on_lower<200u)
+                    c->position.position_ppm=c->position.origin_ppm;
+                else if (t.on_lower>=2500u || m->homing.motion_count<(t.on_lower<800u ? 1u : 3u)) {
+                    movement_fail(c,W600_CONTROL_NO_MOTION); return;
+                }
             }
         }
-        c->moving=false; e->moving=false; c->have_move=true; c->last_move_at=now;
+        c->moving=false; e->moving=false; c->have_move=true;
+        /* Re-arm only on a later successful move, after 30 minutes. */
+        if ((uint32_t)(now-c->sequence.attempt_started_at)>=18000000u && !c->interrupted_move)
+            c->recovery_used=false;
         return;
     }
     if (e->mode_known!=1 || live(c) || e->calibration_pending) return;
@@ -155,7 +192,7 @@ static void __attribute__((noinline)) movement_poll(struct w600_valve_calibratio
     if (!plan.direction) return;
     c->move_budget=plan.required_ticks<200u ? 200u : plan.required_ticks;
     c->move_target=target; c->move_stopping=false; c->interrupted_move=false;
-    c->saw_motion=false; c->move_samples=0;
+    c->saw_motion=false; c->last_motion_on=0;
     c->moving=true; e->moving=true;
     c->control_updates=e->control_updates;
     if (!w600_motor_service_begin(m,plan.direction)) movement_fail(c,W600_CONTROL_DRIVER);
@@ -252,7 +289,17 @@ void w600_valve_calibration_poll(struct w600_valve_calibration *c,uint32_t now,b
         c->started_token=0;
     }
     if (e->calibration_pending && !sensor_busy && stopped(m) && !live(c)) {
-        if (m->phase==W600_MOTOR_DONE && !w600_motor_service_rearm(m)) return;
+        /* Off cancels the queued search. A following explicit calibration
+         * can arrive in the same UART burst and owns its own reference. */
+        if (!e->mode) c->relearning=false;
+        if (c->relearning && (uint32_t)(now-c->last_move_at)<20000u) return;
+        if ((c->relearning && !requested(c,now)) ||
+            (m->phase==W600_MOTOR_DONE && !w600_motor_service_rearm(m))) {
+            if (!c->relearning) return; /* Manual command can precede the normal 101 ms rest. */
+            e->calibration_pending=false;
+            e->control_error=c->motion_error;
+            publish(c); return;
+        }
         if (m->phase!=W600_MOTOR_IDLE) return;
         e->calibration_pending=false;
         motor_position_invalidate(&c->position);
@@ -261,7 +308,9 @@ void w600_valve_calibration_poll(struct w600_valve_calibration *c,uint32_t now,b
             e->control_enabled=false; publish(c); return;
         }
         c->started_token=0;
-        c->calibration_preparing=c->sequence.confirmation.max_sample_gap_ticks!=0;
+        /* Unknown stop: use the bidirectional probe, not a forced retraction.
+         * A closed probe with no motion is followed by an opening probe. */
+        c->calibration_preparing=!c->relearning && c->sequence.confirmation.max_sample_gap_ticks!=0;
         if (c->calibration_preparing)
             (void)motor_calibration_retract_start(&c->sequence,now,&policy,true);
         else (void)motor_calibration_start(&c->sequence,now,&policy,true);
@@ -314,7 +363,12 @@ void w600_valve_calibration_poll(struct w600_valve_calibration *c,uint32_t now,b
     }
     if (c->sequence.state==MOTOR_CAL_CANDIDATE && !c->calibration_applied) {
         const struct motor_calibration_candidate *v=&c->sequence.candidate;
-        c->calibration_applied=motor_position_reference(&c->position,v->opening_ticks,v->closing_ticks,
+        /* Two repeatable strokes can still be a new obstruction: compare
+         * against the previous mounted travel before accepting a shorter span. */
+        c->calibration_applied=(!c->relearning ||
+            (v->opening_ticks*4u>=c->position.opening_ticks*3u &&
+             v->closing_ticks*4u>=c->position.closing_ticks*3u)) &&
+            motor_position_reference(&c->position,v->opening_ticks,v->closing_ticks,
                                       v->final_endpoint_permille);
         if (!c->calibration_applied)
             motor_calibration_abort(&c->sequence);

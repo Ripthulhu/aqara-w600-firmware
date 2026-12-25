@@ -26,7 +26,7 @@ Set `CIU32_SDK` to the SDK project folder:
 export CIU32_SDK='/absolute/path/to/CIU32L071 EclipseExampleProject'
 python3 firmware/build.py \
   --flash-application \
-  --controller-revision 55 \
+  --controller-revision 57 \
   --development-link-only
 ```
 
@@ -44,10 +44,16 @@ Standby current and battery life have not been measured for this release.
 
 On a runtime radio or STOP fault, the controller verifies motor shutdown and
 requests one recovery reboot if flash is idle and outside OTA. It retains the
-fault code in SRAM and uses light sleep after that reboot. The firmware does
-not start calibration on its own. A repeat
-fault remains stopped rather than rebooting again. The linked tests inject both
+fault code in SRAM and uses light sleep after that reboot. A reset does not
+start the motor. In build 57, a successful radio reply after the first minute
+of uptime and a safe idle state re-arm recovery. Before that, a repeat fault
+stops the controller. The linked tests inject both
 fault classes and check that the recovered controller answers a radio command.
+
+Controller 56 also uses that recovery reboot for a display fault. It checks
+the motor is off first and does not restore an interrupted move. If the
+display fails again, the head reports Off and a fault. It can still receive
+an OTA when the motor, display and shared peripherals have been released.
 
 Controller 55 keeps calibration and position through ordinary STOP. On a
 firmware-requested recovery reset, it also restores the most recent stopped
@@ -56,6 +62,26 @@ Off. A power loss, move interrupted in progress, missing or damaged record, or
 firmware update requires a fresh reference. This does not write flash on moves.
 SWD-only mounting commands are excluded from the normal build; use
 `--mount-bench --development-link-only` for an off-radiator lab image.
+
+### Motor feedback and lost position
+
+The W600 estimates travel from motor run time. Back-EMF samples during drive
+pauses confirm shaft rotation, not pin position or water flow. A slipping
+gear can still turn the motor without moving the pin.
+
+Build 57 requires sustained rotation on normal moves. A stop before 75% of
+the planned trip cannot establish an endpoint. After unexpected resistance
+or missing motion, the controller discards the position and stops the drive.
+If heat is still requested after a two-second rest and the driver stopped
+cleanly, it can run one mounted calibration. It tries the other direction
+if the initial probe cannot move. Both directions must produce repeatable
+strokes at least 75% as long as their previous calibrated times.
+
+The search is limited to six minutes. Off cancels it. Failure leaves the
+position unknown; another automatic attempt requires a successful move at
+least 30 minutes after the calibration began. A manual calibration remains
+available. While awake, the controller repeats progress every minute and
+settled positions every four minutes. These reports do not wake the display.
 
 ## Update authorization and packaging
 
@@ -75,7 +101,7 @@ as `W600-2848.ota`, then run:
 
 ```sh
 python3 tools/package_ota.py --stock W600-2848.ota \
-  --image w600-controller55.bin --revision 55 --output w600-custom55.ota
+  --image w600-controller57.bin --revision 57 --output w600-custom57.ota
 ```
 
 The packer checks the donor's pinned SHA-256 and keeps its radio payload

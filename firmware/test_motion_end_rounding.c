@@ -15,6 +15,7 @@ int main(void)
             movement_poll(&f.control,now,false);assert(starts==1 && f.control.moving);
             uint32_t full=opening ? 388588 : 387535;
             now=full+extras[i];on=now;f.motor.samples=2;f.motor.last_mv=1500;
+            f.motor.homing.state=MOTOR_HOMING_SEEK_ENDPOINT;f.motor.sample_on_lower=on;
             movement_poll(&f.control,now,false);
             if(extras[i]>50) {
                 assert(f.control.motion_error==W600_CONTROL_POSITION && !f.control.calibration_applied);

@@ -45,6 +45,11 @@ struct w600_radio {
     uint32_t tx_target_count;
     bool target_pending, tx_target;
     uint32_t target_change_count, last_target_change_at;
+    /* IRQ drops input after a stream break. Only a quiescent owner may
+     * discard the partial command instead of aborting its operation. */
+    volatile uint8_t rx_lost;
+    bool allow_resync;
+    uint32_t last_command_reply_at;
 #ifdef W600_OTA_RECEIVER
     struct w600_ota *ota;
     bool reply_ota,tx_ota;

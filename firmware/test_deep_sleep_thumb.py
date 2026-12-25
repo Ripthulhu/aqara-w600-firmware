@@ -14,7 +14,7 @@ EXTI, NVIC, SCR = 0x40021800, 0xe000e100, 0xe000ed10
 LINES = (1 << 1) | (1 << 2) | (1 << 8) | (1 << 10)
 IRQS = (1 << 5) | (1 << 6) | (1 << 7) | (1 << 30)
 CASES = ('timer', 'zigbee_early', 'zigbee_late', 'button', 'clockwise', 'counterclockwise', 'opposite')
-RECOVERY_CASES = ('radio_recovery', 'stop_recovery')
+RECOVERY_CASES = ('radio_recovery', 'stop_recovery', 'display_recovery')
 
 
 class DeepCore(WireCore, clock.ClockCore):
@@ -189,12 +189,15 @@ class RecoveryCore(DeepCore):
     def code(self, cpu, address, size, user):
         if address == self.symbols['fatal']:
             self.fatal_steps = -256  # Include the retained-reference write before stopping the model.
+        if self.fault == 'boot_noise' and address == self.symbols['w600_radio_init']:
+            self.uart_error = 8
         super().code(cpu, address, size, user)
 
     def write(self, cpu, access, address, size, value, user):
         if address == 0xe000ed0c:
             assert size == 4 and value == 0x05fa0004 and self.off() and self.selectors_low()
-            assert not self.get(0x40022010) & 0x10000 and not self.timer_runs
+            assert not self.get(0x40022010) & 0x10000
+            assert not self.timer_runs or (self.fault == 'display_recovery' and len(self.timer_runs) == 1)
             self.reset_requests += 1
         else:
             super().write(cpu, access, address, size, value, user)
@@ -209,31 +212,41 @@ def recovery_run(data, symbols, fault, layout, *, interrupted=False):
     at = seed_stopped_reference(m, symbols, layout)
     app.until(m, lambda: any(bytes.fromhex('071c030178') in f.payload
         for f in (app.frames(m) or []) if f.kind == 5))
-    if interrupted:
+    if interrupted and fault == 'display_recovery':
+        m.rx.extend(app.base.encode(app.base.Frame(0x61, 2, bytes.fromhex('07090001'))))
+        app.until(m, lambda: len(m.timer_runs) == 1 and not m.off())
+    elif interrupted:
         m.cpu.mem_write(at + layout[4], b'\x01')
     if fault == 'stop_recovery':
         app.until(m, lambda: m.clock_report()[0] == 5 and m.get(symbols['vbat_report'] + 36) == 1)
         m.put(symbols['app_ticks'], 10000)
+    elif fault == 'display_recovery':
+        m.put(service.display.UART2 + 0x0c, 2499)
     else:
-        m.uart_error = 8
+        m.put(app.base.UART + 0x0c, 416)  # Lost UART configuration still requires a reset.
     app.until(m, lambda: m.reason == 'fatal')
-    assert m.report()[2:5] == (0xe0, 17 if fault == 'stop_recovery' else 7, 1)
+    cause = {'stop_recovery': 17, 'radio_recovery': 7, 'display_recovery': 11}[fault]
+    assert m.report()[2:5] == (0xe0, cause, 1)
     assert m.reset_requests == 1
     cookie = symbols['recovery']
     assert m.get(cookie) == 0x57365243 and m.get(cookie + 4) & 255 == m.report()[3]
     # A fresh core supplies the reset bootloader/clock handoff, with only the
     # recovery record carried over. Verify it responds before injecting again.
-    r = RecoveryCore(data, symbols, 'radio_recovery')
+    r = RecoveryCore(data, symbols, 'boot_noise' if fault == 'radio_recovery' else 'radio_recovery')
     saved = bytes(m.cpu.mem_read(cookie, 24))
     r.cpu.mem_write(cookie, saved)
     r.put(RCC + 0x44, 1 << 28)
     r.boot()
     assert r.get(symbols['w600_stop_bench_enable']) == 0 and r.report()[2:4] == (2, 0)
+    if fault == 'radio_recovery':
+        app.until(r, lambda: r.get(symbols['app_ticks']) >= 10)
+        assert not r.uart_error
     r.rx.extend(app.base.encode(app.base.Frame(0x60, 2, bytes.fromhex('07000407d0'))))
     app.until(r, lambda: app.reply_count(r) == 1)
     assert not r.stops and r.off() and not r.timer_runs
     assert r.get(cookie + 8) == 0
     if interrupted:
+        assert int.from_bytes(saved[8:12], 'little') == 0
         app.until(r, lambda: any(f.kind == 5 and f.payload.startswith(
             bytes.fromhex('071c03ffff07030000')) for f in (app.frames(r) or [])))
     else:
@@ -249,8 +262,44 @@ def recovery_run(data, symbols, fault, layout, *, interrupted=False):
             app.until(other, lambda: any(f.kind == 5 and f.payload.startswith(
                 bytes.fromhex('071c03ffff07030000')) for f in (app.frames(other) or [])))
             assert other.off() and not other.timer_runs
-    r.uart_error = 8
-    app.until(r, lambda: r.reason == 'fatal')
+    if fault == 'display_recovery':
+        assert m.get(cookie + 4) >> 8 == 1  # Display context (baud register).
+        r.pressed=True; r.levels(service.PB)
+        app.until(r, lambda: r.display_report()[5] == 2000 and r.display_report()[2] == 0)
+        r.put(service.display.UART2 + 0x0c, 2499)
+        app.until(r, lambda: any(f.kind == 5 and f.payload.startswith(bytes.fromhex('070b000007030000'))
+            for f in (app.frames(r) or [])))
+        r.rx.extend(app.base.encode(app.base.Frame(0x61, 2, bytes.fromhex('07030001'))))
+        app.until(r, lambda: app.base.Frame(0x61, 3, bytes.fromhex('030703')) in (app.frames(r) or []))
+        assert r.reason != 'fatal' and not r.timer_runs
+        shallow = r.idle_sleep_count
+        app.until(r, lambda: r.idle_sleep_count >= shallow + 2)
+        assert not r.stops
+    elif fault == 'radio_recovery' and not interrupted:
+        # A burst with a damaged calibration request must not cause motion
+        # or exhaust the reset guard. A fresh command must still work.
+        for error in (8, 2):
+            r.uart_error = error
+            r.rx.extend(app.base.encode(app.base.Frame(0x61, 2, bytes.fromhex('07090001'))))
+            start = r.virtual_us
+            app.until(r, lambda: r.virtual_us - start >= 10000)
+            assert not r.uart_error and not r.rx and not r.timer_runs and app.reply_count(r) == 1
+        app.until(r, lambda: r.virtual_us >= 350000)
+        r.put(symbols['app_ticks'], 4 * 86400000)
+        r.rx.extend(app.base.encode(app.base.Frame(0x62, 1, bytes.fromhex('070b071c'))))
+        app.until(r, lambda: app.reply_count(r) == 2 and r.idle_sleep_count and
+                  r.get(service.PA + 0x14) & (1 << 11))
+        app.until(r, lambda: r.get(symbols['recovery_rearmed']) & 255)
+        assert r.off() and not r.timer_runs and r.reset_requests == 0
+        r.put(app.base.UART + 0x0c, 416)
+        app.until(r, lambda: r.reason == 'fatal')
+        assert r.reset_requests == 1 and r.off() and r.get(cookie + 8) == 44000
+        return dict(cause=cause, radio_reply_after_restart=True, settled_reference_restored=True,
+                    deep_sleep_disabled=True, reset_requests=m.reset_requests, repeat_reset_requests=0,
+                    boot_overrun_cleared=True, bad_bursts_discarded=2, later_reset_requests=r.reset_requests)
+    else:
+        r.put(app.base.UART + 0x0c, 416)
+        app.until(r, lambda: r.reason == 'fatal')
     assert r.reset_requests == 0 and r.off(), 'A repeating fault must not reboot-loop'
     return dict(cause=m.report()[3], detail=m.get(cookie + 4) >> 8, radio_reply_after_restart=True,
                 settled_reference_restored=not interrupted,
@@ -268,7 +317,7 @@ if __name__ == '__main__':
         assert case in expected
         if case in RECOVERY_CASES:
             cases[case] = recovery_run(data, manifest['symbols'], case, manifest['test_control_layout'])
-            if case == 'radio_recovery':
+            if case in ('radio_recovery','display_recovery'):
                 cases[case]['interrupted'] = recovery_run(data, manifest['symbols'], case,
                     manifest['test_control_layout'], interrupted=True)
         else:

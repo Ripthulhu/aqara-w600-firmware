@@ -69,7 +69,7 @@ class ApplicationCore(service.ServiceCore):
     def code(self,cpu,address,size,user):
         if self.vbat_launches and not self.injected:
             if self.service_scenario=='vbat_radio_error':
-                self.uart_error=1; self.injected=True
+                self.put(base.UART+0x0c,416); self.injected=True  # Lost UART configuration, not RX noise.
             elif self.service_scenario=='vbat_display_fault':
                 self.put(service.display.UART2+0x1c,self.get(service.display.UART2+0x1c)|8); self.injected=True
         if self.idle_wake_armed and address in self.wfi_sites:
@@ -143,9 +143,20 @@ def idle_ticks(m,count):
         m.reason="foreground_boundary"; m.handler(15)
 
 
+def previous_display_recovery(m):
+    """Boot after an earlier display recovery, without any position to restore."""
+    at=m.symbols['recovery']
+    m.cpu.mem_write(at,bytes(24))
+    m.put(at,0x57365243)
+    m.put(at+4,11|(1<<8))
+    m.put(RCC+0x44,1<<28)
+
+
 def run(data,symbols,scenario):
     precise=scenario.startswith('idle_') or scenario=='calibration_timing_temperature'
     m=(ApplicationCore if precise else NominalCore)(data,symbols,scenario)
+    if scenario in ('temperature_display_fault','vbat_display_fault'):
+        previous_display_recovery(m)  # Exercise cleanup after the one reset is exhausted.
     corrupt={"bad_clock":(RCC+8,0), "bad_pll":(RCC+0x0c,0x20260),
              "bad_latency":(0x40022000,0), "bad_watchdog":(0x40003004,7),
              "bad_iopen":(RCC+0x2c,8), "bad_irq":(0xe000e100,1),
@@ -381,7 +392,7 @@ def run(data,symbols,scenario):
                     if scenario=="temperature_display_fault":
                         m.put(service.display.UART2+0x0c,2499); injected=True
                     elif scenario=="temperature_radio_error":
-                        m.uart_error=8; injected=True
+                        m.put(base.UART+0x0c,416); injected=True
                 m.step()
             else: raise AssertionError((scenario,"No temperature result",m.report()))
             r=m.report()

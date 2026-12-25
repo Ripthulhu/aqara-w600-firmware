@@ -146,7 +146,18 @@ flags += ["-DW600_CONTROLLER_REVISION="+str(args.controller_revision)]
 objects=[]
 for unit in units:
     obj=OUT/(unit.stem+".o")
-    subprocess.check_call([PREFIX+"gcc",*flags,"-c",str(unit),"-o",str(obj)])
+    # Keep nearby application state on a shared base pointer, and avoid
+    # expanding the large receive state machine in the 52,720-byte image.
+    extra=[]
+    if flash:
+        if unit.stem in ("app","ota_flash","settings_app"):
+            extra=["-fno-data-sections"]
+        elif unit.stem=="ota_receiver":
+            extra=["-fno-inline-functions-called-once"]
+        elif unit.stem in ("w600_endpoint","w600_buttons","ota_auth"):
+            # GCC 13 Thumb-1: keep shared expressions instead of expanding them.
+            extra=["-fno-tree-forwprop"]
+    subprocess.check_call([PREFIX+"gcc",*flags,*extra,"-c",str(unit),"-o",str(obj)])
     objects.append(obj)
 if flash:
     subprocess.check_call([PREFIX+'gcc',*flags,'-c',str(ROOT/'verify_settings_flash_regs.c'),
@@ -437,7 +448,7 @@ elif flash:
     ]
     if args.deep_sleep:
         models.append(('deep_sleep_models','test_deep_sleep_thumb.py','deep-sleep-thumb-results.json',[]))
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=min(10,max(3,(os.cpu_count() or 1)//3))) as pool:
         futures={pool.submit(subprocess.check_call,[sys.executable,str(ROOT/script),str(OUT),*extra]):
                  (key,result_file) for key,script,result_file,extra in models}
         try:

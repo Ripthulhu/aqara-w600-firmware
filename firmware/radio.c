@@ -91,11 +91,9 @@ bool w600_radio_init(struct w600_radio *r,uint32_t now)
     w600_endpoint_init(&r->endpoint); w600_pairing_init(&r->pairing);
     w600_decoder_reset(&r->decoder);
     r->initialized=true;
-    if(UART3->ISR&15u) {
-        r->uart_errors=UART3->ISR&15u;
-        return fail(r,W600_RADIO_UART);
-    }
-    RADIO_ICR(15u);
+    /* UART3 was enabled before initialization. Drain a broken first byte
+     * using exactly the same discard boundary as a runtime overrun. */
+    if(UART3->ISR&15u) w600_radio_irq(r,now);
     UART3->CR3=USART_CR3_EIE; UART3->CR1=RADIO_CR1;
     __DSB();
     if(UART3->CR1!=RADIO_CR1 || UART3->CR3!=USART_CR3_EIE)
@@ -111,21 +109,19 @@ void RADIO_RAM w600_radio_irq(struct w600_radio *r,uint32_t now)
         return;
     }
     uint32_t status=UART3->ISR;
-    if(status&USART_ISR_RXNE) {
-        uint8_t byte=RADIO_RDR();
-        uint32_t head=r->rx_head;
-        if((uint32_t)(head-r->rx_tail)>=W600_RADIO_RING_BYTES) {
-            latch_error(r,W600_RADIO_RX_OVERFLOW);
-        } else if(!r->error) {
-            r->ring[head&(W600_RADIO_RING_BYTES-1u)]=byte;
-            r->last_rx_at=now;
-            __DMB(); r->rx_head=head+1u;
-        }
-    }
+    if(!(status&(USART_ISR_RXNE|15u))) return;
+    r->last_rx_at=now;
+    uint8_t byte=(status&USART_ISR_RXNE) ? RADIO_RDR() : 0;
+    uint32_t head=r->rx_head;
     if(status&15u) {
         r->uart_errors|=status&15u;
         RADIO_ICR(status&15u);
-        latch_error(r,W600_RADIO_UART);
+        r->rx_lost=W600_RADIO_UART;
+    } else if((uint32_t)(head-r->rx_tail)>=W600_RADIO_RING_BYTES) {
+        r->rx_lost=W600_RADIO_RX_OVERFLOW;
+    } else if(!r->rx_lost && !r->error) {
+        r->ring[head&(W600_RADIO_RING_BYTES-1u)]=byte;
+        __DMB(); r->rx_head=head+1u;
     }
 }
 
@@ -147,15 +143,20 @@ static void acknowledge_response52(struct w600_radio *r)
     }
 }
 
+static bool can_report(const struct w600_radio *r)
+{
+    return r && r->initialized && !r->error && r->tx_phase!=W600_RADIO_STOPPED &&
+        !__get_IPSR();
+}
+
 bool w600_radio_request_pairing(struct w600_radio *r,uint32_t now)
 {
-    if(!r || !r->initialized || r->error || r->tx_phase==W600_RADIO_STOPPED) return false;
-    if(__get_IPSR() || !clock_ok(r,now,false)) return false;
+    if(!can_report(r) || !clock_ok(r,now,false)) return false;
 #ifdef W600_OTA_RECEIVER
     if(r->ota && w600_ota_active(r->ota))return false;
 #endif
     if(r->tx_phase!=W600_RADIO_IDLE || r->reply_pending || r->management_pending ||
-       r->rx_head!=r->rx_tail || r->decoder.used) return false;
+       r->rx_lost || r->rx_head!=r->rx_tail || r->decoder.used) return false;
     r->pairing_events|=w600_pairing_update(&r->pairing,NULL,now);
     if(!w600_pairing_prepare(&r->pairing,r->next_sequence,now,&r->management)) return false;
     if(++r->next_sequence==0) r->next_sequence=1;
@@ -166,24 +167,21 @@ bool w600_radio_request_pairing(struct w600_radio *r,uint32_t now)
 
 bool w600_radio_report_temperature(struct w600_radio *r)
 {
-    if(!r || !r->initialized || r->error || r->tx_phase==W600_RADIO_STOPPED ||
-       __get_IPSR() || !(r->endpoint.known&W600_KNOWN_LOCAL_TEMP)) return false;
+    if(!can_report(r) || !(r->endpoint.known&W600_KNOWN_LOCAL_TEMP)) return false;
     r->temperature_pending=true;
     return true;
 }
 
 bool w600_radio_report_control(struct w600_radio *r)
 {
-    if(!r || !r->initialized || r->error || r->tx_phase==W600_RADIO_STOPPED ||
-       __get_IPSR()) return false;
+    if(!can_report(r)) return false;
     r->control_pending=true;
     return true;
 }
 
 bool w600_radio_report_target(struct w600_radio *r)
 {
-    if(!r || !r->initialized || r->error || r->tx_phase==W600_RADIO_STOPPED ||
-       __get_IPSR() || !(r->endpoint.known&W600_KNOWN_TARGET)) return false;
+    if(!can_report(r) || !(r->endpoint.known&W600_KNOWN_TARGET)) return false;
     r->target_pending=true;
     return true;
 }
@@ -276,6 +274,7 @@ static bool service_tx(struct w600_radio *r,uint32_t now)
     else if(r->tx_target) { ++r->tx_target_count; r->tx_target=false; }
     else {
         ++r->tx_reply_count; r->reply_pending=false;
+        if(r->reply.kind==3 || r->reply.kind==4) r->last_command_reply_at=now;
 #ifdef W600_OTA_RECEIVER
         if(r->tx_ota && r->ota)w600_ota_sent(r->ota,now);
         r->tx_ota=false; r->reply_ota=false;
@@ -286,12 +285,35 @@ static bool service_tx(struct w600_radio *r,uint32_t now)
     return true;
 }
 
+/* At most five control records (21 bytes) or one temperature record. */
+static void report_field(struct w600_frame *f,uint8_t id,uint8_t type,uint16_t value)
+{
+    uint8_t *p=f->payload+f->length;
+    *p++=7; *p++=id; *p++=type;
+    if(type>=3) *p++=(uint8_t)(value>>8);
+    *p++=(uint8_t)value;
+    f->length=(uint16_t)(p-f->payload);
+}
+
 bool w600_radio_poll(struct w600_radio *r,uint32_t now)
 {
     if(!r || !r->initialized || r->tx_phase==W600_RADIO_STOPPED) return false;
     if(r->error) return fail(r,(enum w600_radio_error)r->error);
     if(__get_IPSR()) return fail(r,W600_RADIO_CONTEXT);
     if(!clock_ok(r,now,true)) return false;
+    if(r->rx_lost) {
+        if(!r->allow_resync) return fail(r,(enum w600_radio_error)r->rx_lost);
+        /* Discard the whole burst, including queued bytes from before the
+         * loss. Never splice a suffix onto a partial command. Keep TX alive. */
+        r->rx_tail=r->rx_head;
+        w600_decoder_reset(&r->decoder);
+        uint32_t mask=__get_PRIMASK(); __disable_irq();
+        if((uint32_t)(now-r->last_rx_at-5u)<HALF) {
+            r->rx_lost=0;
+            ++r->partial_reset_count;
+        }
+        __set_PRIMASK(mask);
+    }
     if(!(RCC->IOPEN&RCC_IOPEN_GPIOAEN) || !(RCC->APB1EN&RCC_APB1EN_UART3EN) ||
        UART3->CR1!=RADIO_CR1 || UART3->CR2 || UART3->CR3!=USART_CR3_EIE ||
        UART3->BRR!=417u || (GPIOA->MODE&(3u<<22))!=(1u<<22) ||
@@ -312,7 +334,7 @@ bool w600_radio_poll(struct w600_radio *r,uint32_t now)
     }
 #endif
     bool needs_input=false;
-    for(unsigned budget=0;budget<W600_RADIO_POLL_BYTES && !r->reply_pending;++budget) {
+    for(unsigned budget=0;budget<W600_RADIO_POLL_BYTES && !r->reply_pending && !r->rx_lost;++budget) {
         if(r->error) return fail(r,(enum w600_radio_error)r->error);
         uint32_t tail=r->rx_tail;
         bool decoded=w600_decoder_next(&r->decoder,&r->request);
@@ -323,6 +345,7 @@ bool w600_radio_poll(struct w600_radio *r,uint32_t now)
             decoded=w600_decoder_feed(&r->decoder,byte,&r->request);
         }
         if(decoded) {
+            if(r->rx_lost) break;
             if(r->error) return fail(r,(enum w600_radio_error)r->error);
             ++r->rx_frame_count;
             uint32_t first=r->rx_tail-r->decoder.used-((uint32_t)r->request.length+10u);
@@ -374,77 +397,35 @@ bool w600_radio_poll(struct w600_radio *r,uint32_t now)
     if(r->ota && w600_ota_active(r->ota))return true;
 #endif
     if(r->management_pending) return start_tx(r,true,now);
-    if(r->control_pending) {
+    bool control=r->control_pending, target=!control && r->target_pending;
+    if(!control && !target && !r->temperature_pending) return true;
+    r->reply.sequence=r->next_sequence; r->reply.kind=5; r->reply.length=0;
+    const struct w600_endpoint *e=&r->endpoint;
+    if(control) {
         r->control_pending=false;
-        r->reply.sequence=r->next_sequence; r->reply.kind=5; r->reply.length=0;
         /* False means failure to the radio; unreferenced at boot is not failure. */
-        const struct w600_endpoint *e=&r->endpoint;
-        bool drive_fault=e->control_error>=W600_CONTROL_NO_MOTION &&
-                         e->control_error<=W600_CONTROL_DRIVER;
-        if(!e->calibration_busy && !e->calibration_pending &&
-           (e->calibrated || e->calibration_error || drive_fault)) {
-            r->reply.payload[0]=7; r->reply.payload[1]=0x0b; r->reply.payload[2]=0;
-            r->reply.payload[3]=(uint8_t)r->endpoint.calibrated;
-            r->reply.length=4;
-        }
-        bool reference_unknown=!e->opening_known && !e->calibrated &&
-            !e->calibration_busy && !e->calibration_pending &&
-            !e->calibration_error && !drive_fault;
-        if(r->endpoint.opening_known || reference_unknown) {
-            unsigned at=r->reply.length;
-            /* Custom extension: reserved value, never a physical opening.
-             * The coordinator adapter clears cached position/calibration. */
-            uint16_t opening=reference_unknown ? UINT16_MAX : r->endpoint.opening_permille;
-            r->reply.payload[at]=7; r->reply.payload[at+1]=0x1c; r->reply.payload[at+2]=3;
-            r->reply.payload[at+3]=(uint8_t)(opening>>8); r->reply.payload[at+4]=(uint8_t)opening;
-            r->reply.length=(uint16_t)(at+5);
-        }
-        if(r->endpoint.mode_known) {
-            unsigned at=r->reply.length;
-            r->reply.payload[at]=7; r->reply.payload[at+1]=3; r->reply.payload[at+2]=0;
-            r->reply.payload[at+3]=(uint8_t)(r->endpoint.mode!=0);
-            r->reply.length=(uint16_t)(at+4);
-        }
-        if(r->endpoint.known&W600_KNOWN_EXTERNAL_USE) {
-            unsigned at=r->reply.length;
-            r->reply.payload[at]=7; r->reply.payload[at+1]=4; r->reply.payload[at+2]=1;
-            r->reply.payload[at+3]=r->endpoint.external_use;
-            r->reply.length=(uint16_t)(at+4);
-        }
-        if(r->endpoint.known&W600_KNOWN_CHILD_LOCK) {
-            unsigned at=r->reply.length;
-            r->reply.payload[at]=7; r->reply.payload[at+1]=0x18; r->reply.payload[at+2]=0;
-            r->reply.payload[at+3]=(uint8_t)r->endpoint.child_locked;
-            r->reply.length=(uint16_t)(at+4);
-        }
-        if(!r->reply.length) return true;
-        if(++r->next_sequence==0) r->next_sequence=1;
-        if(!start_tx(r,false,now)) return false;
-        r->tx_control=true;
-        return true;
-    }
-    if(r->target_pending) {
+        bool settled=!e->calibration_busy && !e->calibration_pending;
+        bool result=e->calibrated || e->calibration_error ||
+            (e->control_error>=W600_CONTROL_NO_MOTION && e->control_error<=W600_CONTROL_DRIVER);
+        if(settled && result) report_field(&r->reply,0x0b,0,e->calibrated);
+        /* 0xffff invalidates cached position/calibration in the coordinator adapter. */
+        if(!settled && e->control_error==W600_CONTROL_RELEARNING)
+            report_field(&r->reply,0x1c,3,UINT16_MAX-1u);
+        else if(e->opening_known || (settled && !result))
+            report_field(&r->reply,0x1c,3,e->opening_known ? e->opening_permille : UINT16_MAX);
+        if(e->mode_known) report_field(&r->reply,3,0,e->mode!=0);
+        if(e->known&W600_KNOWN_EXTERNAL_USE) report_field(&r->reply,4,1,e->external_use);
+        if(e->known&W600_KNOWN_CHILD_LOCK) report_field(&r->reply,0x18,0,e->child_locked);
+    } else if(target) {
         r->target_pending=false;
-        if(!(r->endpoint.known&W600_KNOWN_TARGET)) return true;
-        uint16_t raw=r->endpoint.target_raw;
-        r->reply.sequence=r->next_sequence; r->reply.kind=5; r->reply.length=5;
-        r->reply.payload[0]=7; r->reply.payload[1]=0; r->reply.payload[2]=4;
-        r->reply.payload[3]=(uint8_t)(raw>>8); r->reply.payload[4]=(uint8_t)raw;
-        if(++r->next_sequence==0) r->next_sequence=1;
-        if(!start_tx(r,false,now)) return false;
-        r->tx_target=true;
-        return true;
-    }
-    if(r->temperature_pending) {
+        if(e->known&W600_KNOWN_TARGET) report_field(&r->reply,0,4,e->target_raw);
+    } else {
         r->temperature_pending=false;
-        if(!(r->endpoint.known&W600_KNOWN_LOCAL_TEMP)) return true;
-        uint16_t raw=r->endpoint.local_temp_raw;
-        r->reply.sequence=r->next_sequence; r->reply.kind=5; r->reply.length=5;
-        r->reply.payload[0]=7; r->reply.payload[1]=6; r->reply.payload[2]=4;
-        r->reply.payload[3]=(uint8_t)(raw>>8); r->reply.payload[4]=(uint8_t)raw;
-        if(++r->next_sequence==0) r->next_sequence=1;
-        if(!start_tx(r,false,now)) return false;
-        r->tx_temperature=true;
+        if(e->known&W600_KNOWN_LOCAL_TEMP) report_field(&r->reply,6,4,e->local_temp_raw);
     }
+    if(!r->reply.length) return true;
+    if(++r->next_sequence==0) r->next_sequence=1;
+    if(!start_tx(r,false,now)) return false;
+    r->tx_control=control; r->tx_target=target; r->tx_temperature=!control && !target;
     return true;
 }

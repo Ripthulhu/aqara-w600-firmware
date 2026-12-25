@@ -269,6 +269,137 @@ static void normal_controls(void)
     step(&f,true); assert(command(&f,39,3,0)==0); settled(&f);
     assert(!f.control.motion_error); /* Immediate Off is not a no-motion fault. */
 }
+static void ordinary_motion_evidence(void)
+{
+    struct fixture f;
+    for (unsigned opening=0;opening<2;++opening) {
+        /* A jam after 400 ms can satisfy the electrical stop detector, but
+         * cannot complete a 2 s closing or 4 s opening stroke. */
+        for (unsigned early=0;early<2;++early) {
+            reference(&f,opening ? 0 : 1000);
+            if (opening) {
+                word(&f,0,2200); word(&f,5,2100);
+                assert(command(&f,60,3,1)==0);
+            }
+            travel_ticks=early ? 4000 : (opening ? 36000 : 18000);
+            settled(&f);
+            assert(f.motor.stop_confirmed && !f.motor.error && starts==1);
+            assert(f.motor.homing.state==MOTOR_HOMING_ENDPOINT_OBSERVED);
+            if (early) {
+                assert(f.control.motion_error==W600_CONTROL_ENDPOINT && !f.endpoint.calibrated);
+                assert(f.endpoint.calibration_pending==opening);
+                assert(!f.endpoint.opening_known && !f.control.position.valid);
+            } else {
+                assert(!f.endpoint.control_error && f.endpoint.calibrated && f.endpoint.opening_known);
+                assert(f.endpoint.opening_permille==(opening ? 1000 : 0));
+            }
+        }
+    }
+
+    reference(&f,0); word(&f,0,2200); word(&f,5,2100);
+    assert(command(&f,61,3,1)==0);
+    /* Sample 1 is stationary, sample 2 is a spike, then zeros for the
+     * remaining stroke. No intermediate position may escape over UART. */
+    travel_ticks=500;
+    for (unsigned i=0;i<1600 && !f.control.motion_error;++i) {
+        step(&f,true);
+        assert(!f.endpoint.opening_known && !f.control.saw_motion);
+    }
+    assert(f.control.motion_error==W600_CONTROL_NO_MOTION && !f.endpoint.calibrated);
+    assert(on==policy.probe_on_ticks && f.motor.stop_confirmed && !f.motor.error);
+    assert(f.endpoint.control_enabled && !f.endpoint.moving && finishes==1);
+    for(unsigned i=0;i<150;++i) step(&f,true);
+    assert(starts==1 && command(&f,62,3,0)==0);
+    /* A clean mechanical stop allows explicit recalibration, not a retry. */
+    travel_ticks=25000; f.control.sequence.confirmation=confirmation; patterned=true;
+    assert(command(&f,63,9,1)==0);
+    for (unsigned i=0;i<60000 && !f.endpoint.calibrated;++i) step(&f,true);
+    assert(f.endpoint.calibrated && f.endpoint.opening_known && !f.endpoint.opening_permille);
+    assert(!f.endpoint.control_error && !f.control.motion_error);
+
+    reference(&f,0); word(&f,0,2200); word(&f,5,2100);
+    assert(command(&f,64,3,1)==0);
+    for(unsigned i=0;i<601;++i) step(&f,true);
+    assert(f.endpoint.opening_known && f.endpoint.moving && f.endpoint.opening_permille>0);
+    /* Valid ADC traffic but sustained loss of rotation, not a hard endpoint. */
+    running_mv=350; settled(&f);
+    assert(f.control.motion_error==W600_CONTROL_NO_MOTION && !f.endpoint.opening_known);
+    assert(f.motor.stop_confirmed && !f.motor.error && on<=8020 && starts==1);
+
+    reference(&f,0); word(&f,0,2200); word(&f,5,2100);
+    assert(command(&f,65,3,1)==0);
+    now=UINT32_MAX-2000u; startup_ticks=1200;
+    for(unsigned i=0;i<800;++i) {
+        running_mv=(i>=500 && i<560) ? 450 : 1100;
+        step(&f,true);
+        if(i<320) assert(!f.endpoint.opening_known);
+        if(i>=350) assert(f.endpoint.opening_known && f.endpoint.moving);
+    }
+    settled(&f);
+    assert(f.endpoint.opening_permille==1000 && !f.endpoint.control_error && starts==1);
+
+    reference(&f,0); word(&f,0,2200); word(&f,5,2100);
+    assert(command(&f,66,3,1)==0);
+    for(unsigned i=0;i<12;++i) step(&f,true);
+    assert(!f.endpoint.opening_known && f.control.position.position_ppm>0);
+    assert(command(&f,67,3,0)==0); settled(&f);
+    assert(f.control.position.position_ppm==0 && !f.control.motion_error && starts==1);
+    puts("PASS ordinary motion: early stops, startup spike, feedback loss, noisy startup, interruption, explicit recalibration");
+}
+static void automatic_reference_search(void)
+{
+    for (unsigned scenario=0;scenario<9;++scenario) {
+        struct fixture f; reference(&f,0);
+        now=UINT32_MAX-9000u;
+        f.control.sequence.confirmation=confirmation;
+        word(&f,0,2200); word(&f,5,2100);
+        assert(command(&f,80,3,1)==0);
+        still_motor=scenario==0; travel_ticks=4000;
+        settled(&f);
+        assert(f.motor.stop_confirmed && starts==1 && !f.endpoint.opening_known);
+        assert(f.endpoint.calibration_pending && f.endpoint.control_error==W600_CONTROL_RELEARNING);
+        for(unsigned i=0;i<1999;++i) step(&f,true);
+        assert(starts==1);
+        if(scenario==1 || scenario>=6) {
+            if(scenario==1) assert(command(&f,81,3,0)==0);
+            if(scenario==6) word(&f,5,2201);
+            if(scenario==7) word(&f,0,2050);
+            if(scenario==8) f.motor.completed_ms=now; /* Simulate a driver refusing rearm. */
+            for(unsigned i=0;i<3000;++i) step(&f,true);
+            assert(!f.control.relearning && starts==1 && f.motor.stop_confirmed);
+            assert(!f.endpoint.calibration_pending && !f.endpoint.opening_known && f.endpoint.control_error);
+            continue;
+        }
+        travel_ticks=scenario==2 ? 25000 : 40000;
+        patterned=scenario!=0;
+        closed_start=scenario==3;
+        step(&f,true);
+        assert(starts==2 && directions[1]==2 && f.endpoint.calibration_busy);
+        if(scenario==4) assert(command(&f,82,3,0)==0);
+        for(unsigned i=0;i<90000 && f.control.relearning;++i) {
+            assert(!f.endpoint.opening_known && !f.endpoint.calibrated);
+            step(&f,true);
+        }
+        assert(!f.control.relearning && f.motor.stop_confirmed && !f.endpoint.calibration_busy);
+        if(scenario==3 || scenario==5) {
+            assert(f.endpoint.calibrated && f.endpoint.opening_known && !f.endpoint.control_error);
+            assert(f.control.sequence.measured_legs==4 && f.control.recovery_used);
+            assert(f.control.position.opening_ticks==40000 && f.control.position.closing_ticks==40000);
+            /* A second failure immediately after re-homing must stay stopped. */
+            patterned=false; still_motor=true;
+            word(&f,0,2150); settled(&f);
+            assert(!f.endpoint.calibrated && !f.endpoint.calibration_pending);
+        } else {
+            assert(!f.endpoint.calibrated && !f.endpoint.opening_known && f.endpoint.calibration_error);
+            if(scenario==0) assert(starts==3 && directions[2]==1 && f.control.sequence.error==MOTOR_CAL_NO_MOTION);
+            if(scenario==2) assert(f.control.sequence.measured_legs==4);
+        }
+        unsigned old=starts;
+        for(unsigned i=0;i<8000;++i) step(&f,true);
+        assert(starts==old && !f.endpoint.calibration_pending && !f.endpoint.calibration_busy);
+    }
+    puts("PASS autonomous re-reference: two blocked directions, cancellation, short span, closed start, cooldown");
+}
 static void stale_temperature_wrap(void)
 {
     for(unsigned wrap=0;wrap<2;++wrap) for(unsigned off=0;off<2;++off) {
@@ -652,6 +783,8 @@ int main(void)
     slow_start_probe();
     unknown_sensor_selection();
     normal_controls();
+    ordinary_motion_evidence();
+    automatic_reference_search();
     stale_temperature_wrap();
     struct fixture clock; init(&clock); assert(command(&clock,1,9,1)==0);
     w600_valve_calibration_poll(&clock.control,now,false);

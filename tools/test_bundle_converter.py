@@ -31,8 +31,27 @@ const receive = (position, ieee) => converter.fromZigbee[0].convert(null,
   () => {}, {}, {});
 assert.deepEqual(await receive(24, 'stock'), {position: 24});
 assert.deepEqual(await receive(6553.5, 'custom'),
-  {position: null, calibrated: 'not_ready', running_state: 'idle', w600_custom_firmware: true});
+  {position: null, calibrated: 'not_ready', running_state: 'idle', w600_custom_firmware: true, w600_position_report: null});
 assert.deepEqual(await receive(50, 'stock'), {position: 50});
+const snapshot = await receive(6553.4, 'recovering');
+assert.equal(snapshot.calibrated, 'in_progress');
+assert.equal(snapshot.position, null);
+assert.equal(snapshot.w600_recovery_report.ieee, 'recovering');
+const {default: reloaded} = await import('data:text/javascript;base64,ENCODED#reloaded');
+const resumed = await reloaded.fromZigbee[0].convert(null,
+  {cluster: 'manuSpecificLumi', type: 'attributeReport', device: {ieeeAddr: 'recovering'}, data: {0x027b: 1, 0x0360: 12}},
+  () => {}, {}, {state: snapshot});
+assert.equal(resumed.w600_recovery_report, null);
+assert.equal(resumed.w600_position_report.position, 12);
+const frame = (type, data) => converter.fromZigbee[0].convert(null,
+  {cluster: 'manuSpecificLumi', type, device: {ieeeAddr: 'recovering'}, data}, () => {}, {}, {});
+assert.equal((await frame('attributeReport', {0x027b: 1, 0x0360: 7})).w600_position_report.position, 7);
+assert.deepEqual(await frame('readResponse', {0x0360: 6553.4}), {});
+const report = await converter.fromZigbee[0].convert(null,
+  {cluster: 'manuSpecificLumi', type: 'attributeReport', device: {ieeeAddr: 'known'}, data: {0x0360: 24}},
+  () => {}, {}, {state: {w600_custom_firmware: true, calibrated: 'ready'}});
+assert.equal(report.w600_position_report.position, 24);
+assert.ok(Math.abs(report.w600_position_report.ts - Date.now() / 1000) < 1);
 """.replace('ENCODED', encoded)
         subprocess.run(['node', '--input-type=module', '-e', script], check=True)
 

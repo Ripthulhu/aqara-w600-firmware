@@ -35,6 +35,20 @@ Start with **stock 0.0.0_2848**, controller 28 / radio 48.
 GitHub Actions packages each release using a checked stock download, retaining
 the original radio. You do not need a local build or packaging tools.
 
+## Current release: controller 57
+
+- Rejects implausibly short moves instead of treating early resistance as a
+  valid end stop.
+- Can recover a lost position with one bounded, mounted recalibration; Off
+  cancels it and repeated failure remains stopped.
+- Repeats genuine calibration progress and settled-position reports so a
+  restarted Zigbee2MQTT can rebuild state without accepting cached values.
+- Re-arms the one-shot radio/display recovery only after a successful command
+  reply and a confirmed idle motor.
+
+Use the converter shipped with the release. Its recovery latch is part of the
+position-reporting fix and must be updated with the controller.
+
 ## Development
 
 [Build and test](docs/build.md) · [Hardware schematic and pin map](docs/hardware.md) · [Compatibility and limits](docs/status.md)
